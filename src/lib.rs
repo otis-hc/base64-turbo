@@ -3,6 +3,7 @@
 //! [![Crates.io](https://img.shields.io/crates/v/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
 //! [![Documentation](https://docs.rs/base64-turbo/badge.svg)](https://docs.rs/base64-turbo)
 //! [![License](https://img.shields.io/badge/license-0BSD%20OR%20Apache--2.0-blue)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE)
+//! [![Formal Verification](https://img.shields.io/badge/Formal%20Verification-Kani%20Verified-success)](https://github.com/model-checking/kani)
 //!
 //! A SIMD-accelerated Base64 encoder/decoder for Rust, optimized for high-throughput systems.
 //!
@@ -65,13 +66,14 @@
 //! | **`std`** | **Yes** | Enables `String` and `Vec` support. Disable this for `no_std` environments. |
 //! | **`simd`** | **Yes** | Enables runtime detection for AVX2 and SSSE3 intrinsics. If disabled or unsupported by hardware, the crate falls back to scalar logic automatic. |
 //! | **`parallel`** | **No** | Enables [Rayon](https://crates.io/crates/rayon) support. Automatically parallelizes processing for payloads larger than 512KB. Recommended only for massive data ingestion tasks. |
-//! | **`avx512`** | **No** | Enables AVX512-VBMI intrinsics. |
+//! | **`avx512`** | **No** | Enables AVX512 intrinsics. |
 //!
 //! ## Safety & Verification
 //!
 //! This crate utilizes `unsafe` code for SIMD intrinsics and pointer arithmetic to achieve maximum performance.
 //!
-//! *   **Verification:** Core SIMD logic and scalar fallbacks are verified with **MIRI** (Undefined Behavior checker) in CI.
+//! *   **Formal Verification (Kani):** Scalar (Done), SSSE3 (In Progress), AVX2 (Done), AVX512 (In Progress) code mathematic proven to be UB free and panic free.
+//! *   **MIRI Tests:** Core SIMD logic and scalar fallbacks are verified with **MIRI** (Undefined Behavior checker) in CI.
 //! *   **Fuzzing:** The codebase is fuzz-tested via `cargo-fuzz`.
 //! *   **Fallback:** Invalid or unsupported hardware instruction sets are detected at runtime, ensuring safe fallback to scalar code.
 
