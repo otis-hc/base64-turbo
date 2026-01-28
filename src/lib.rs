@@ -3,7 +3,6 @@
 //! [![Crates.io](https://img.shields.io/crates/v/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
 //! [![Documentation](https://docs.rs/base64-turbo/badge.svg)](https://docs.rs/base64-turbo)
 //! [![License](https://img.shields.io/badge/license-0BSD%20OR%20Apache--2.0-blue)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE)
-//! [![Formal Verification](https://img.shields.io/badge/Formal%20Verification-Kani%20Verified-success)](https://github.com/model-checking/kani)
 //!
 //! A SIMD-accelerated Base64 encoder/decoder for Rust, optimized for high-throughput systems.
 //!
@@ -42,7 +41,7 @@
 //!
 //! ### Zero-Allocation API (Slice-based)
 //!
-//! For low-latency/HFT scenarios or `no_std` environments where heap allocation is undesirable.
+//! For low-latency scenarios or `no_std` environments where heap allocation is undesirable.
 //! These methods write directly into a user-provided mutable slice.
 //!
 //! ```rust
@@ -76,6 +75,8 @@
 //! *   **MIRI Tests:** Core SIMD logic and scalar fallbacks are verified with **MIRI** (Undefined Behavior checker) in CI.
 //! *   **Fuzzing:** The codebase is fuzz-tested via `cargo-fuzz`.
 //! *   **Fallback:** Invalid or unsupported hardware instruction sets are detected at runtime, ensuring safe fallback to scalar code.
+//! 
+//! **[Learn More](https://tee-git.com/hacer-bark/base64-turbo/blob/main/docs/verification.md)**: Details on our threat model and formal verification strategy.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
@@ -234,7 +235,7 @@ pub(crate) struct Config {
 /// let encoded = STANDARD.encode(data);
 /// assert_eq!(encoded, "SGVsbG8gd29ybGQ=");
 ///
-/// // Decode to Vec<u8>
+/// // Decode to Result<Vec<u8>, Error>
 /// let decoded = STANDARD.decode(&encoded).unwrap();
 /// assert_eq!(decoded, data);
 /// # }
