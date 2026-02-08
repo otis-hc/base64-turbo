@@ -2,7 +2,7 @@
 //! 
 //! [![Crates.io](https://img.shields.io/crates/v/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
 //! [![Documentation](https://docs.rs/base64-turbo/badge.svg)](https://docs.rs/base64-turbo)
-//! [![License](https://img.shields.io/badge/license-0BSD%20OR%20Apache--2.0-blue)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE)
+//! [![License](https://img.shields.io/crates/l/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
 //! 
 //! **The fastest memory-safe Base64 implementation.**
 //! 
