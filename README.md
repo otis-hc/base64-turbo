@@ -151,4 +151,4 @@ The C library `turbo-base64` is the current theoretical "speed of light." Howeve
 
 ## License
 
-This project licensed under either the [MIT License](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE-MIT) or the [Apache License, Version 2.0](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENCE-APACHE) at your option.
+This project licensed under either the [MIT License](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE-MIT) or the [Apache License, Version 2.0](https://tee-git.com/hacer-bark/base64-turbo/blob/main/LICENSE-APACHE) at your option.
