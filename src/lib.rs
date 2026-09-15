@@ -139,17 +139,16 @@
 //! review alone we stack independent verification layers that cover each other's blind
 //! spots:
 //!
-//! *   **Model checking (Kani):** For the Scalar and AVX2 kernels, Kani explores
-//!     *every possible input byte value* at lengths chosen to exercise each loop tier and the
-//!     scalar-tail handoff, proving the kernel does not panic, does not read or write out of
-//!     bounds, and round-trips exactly. On AVX2 a second layer of proofs takes the loop
+//! *   **Model checking (Kani):** For the AVX2 and AVX512-VBMI kernels, Kani explores
+//!     *every possible input byte value* in selected small kernel executions. Separate proofs
+//!     establish that each loop tier and scalar-tail handoff stays in bounds. On AVX2 a second
+//!     layer of proofs takes the loop
 //!     arithmetic on its own, over an unbounded symbolic length and an arbitrary iteration, so
 //!     the in-bounds result there is a machine-checked induction covering every length rather
 //!     than the ones a harness happens to pin. The README spells out what that does and does not
 //!     buy you, along with the AVX512-VBMI and NEON gaps.
-//! *   **MIRI:** All SIMD paths (AVX512-VBMI, AVX2, NEON) and the scalar fallback run under
-//!     **MIRI** (an Undefined Behavior interpreter) in CI, covering every distinct code path at
-//!     least once.
+//! *   **MIRI:** SIMD paths and scalar handoffs run under **MIRI** (an Undefined Behavior
+//!     interpreter) in CI at targeted tier boundaries and alignment cases.
 //! *   **`MemorySanitizer`:** The standard library is rebuilt with instrumentation to confirm we
 //!     never branch on or emit uninitialized memory.
 //! *   **Fuzzing:** 250M+ `cargo-fuzz` iterations across all paths, no crashes to date.

@@ -16,24 +16,28 @@ use core::hint::black_box;
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m128i, __m256i, _mm_sfence, _mm_storeu_si128, _mm_stream_si128, _mm256_add_epi8,
-    _mm256_and_si256, _mm256_andnot_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permutevar8x32_epi32,
-    _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-    _mm256_sub_epi8, _mm256_subs_epu8, _mm256_testz_si256,
+    __m128i, __m256i, _mm_storeu_si128, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
+    _mm256_or_si256, _mm256_permutevar8x32_epi32, _mm256_set_epi8, _mm256_set1_epi8,
+    _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_subs_epu8,
+    _mm256_testz_si256,
 };
+#[cfg(all(target_arch = "x86", not(miri)))]
+use core::arch::x86::{_mm_sfence, _mm_stream_si128};
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_sfence, _mm_storeu_si128, _mm_stream_si128, _mm256_add_epi8,
-    _mm256_and_si256, _mm256_andnot_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permutevar8x32_epi32,
-    _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-    _mm256_sub_epi8, _mm256_subs_epu8, _mm256_testz_si256,
+    __m128i, __m256i, _mm_storeu_si128, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
+    _mm256_or_si256, _mm256_permutevar8x32_epi32, _mm256_set_epi8, _mm256_set1_epi8,
+    _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_subs_epu8,
+    _mm256_testz_si256,
 };
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use core::arch::x86_64::{_mm_sfence, _mm_stream_si128};
 
 // Verification: Kani proofs, intrinsic models, model/hardware equivalence,
 // and the Miri + hardware coverage suites.
@@ -57,7 +61,11 @@ mod verify;
 /// `verify` enters the tier at exactly this length, and the README's note that
 /// the path needs a 4 MiB input to execute is stated against it. Scaling can
 /// only raise the gate above it.
+#[cfg(not(miri))]
 const NT_STORE_MIN_LEN: usize = 4 << 20;
+/// Small enough for Miri to exercise the same tier without a multi-megabyte run.
+#[cfg(miri)]
+const NT_STORE_MIN_LEN: usize = 1024;
 
 /// Input length from which the encoder switches to non-temporal stores: 5/8 of
 /// the last-level cache, never below [`NT_STORE_MIN_LEN`].
@@ -200,10 +208,17 @@ fn encode_vec_avx2(input: __m256i, k: &EncodeConstantsAvx2) -> __m256i {
 #[target_feature(enable = "avx2")]
 unsafe fn store_chars_avx2<const NT: bool>(dst: *mut u8, chars: __m256i) {
     if NT {
-        let half = dst.cast::<__m128i>();
+        #[cfg(miri)]
         unsafe {
-            _mm_stream_si128(half, _mm256_castsi256_si128(chars));
-            _mm_stream_si128(half.add(1), _mm256_extracti128_si256(chars, 1));
+            _mm256_storeu_si256(dst.cast::<__m256i>(), chars);
+        }
+        #[cfg(not(miri))]
+        {
+            let half = dst.cast::<__m128i>();
+            unsafe {
+                _mm_stream_si128(half, _mm256_castsi256_si128(chars));
+                _mm_stream_si128(half.add(1), _mm256_extracti128_si256(chars, 1));
+            }
         }
     } else {
         unsafe { _mm256_storeu_si256(dst.cast::<__m256i>(), chars) };
@@ -258,6 +273,7 @@ unsafe fn encode_wide_avx2<const NT: bool, const URL: bool>(
         remaining -= ENC_UNROLL;
     }
 
+    #[cfg(not(miri))]
     if NT {
         // Non-temporal stores are not ordered against the caller's later loads.
         _mm_sfence();

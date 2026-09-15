@@ -126,30 +126,8 @@ pub const URL_SAFE_PAD_INDIFFERENT: Engine = Engine {
     decode_padding_indifferent: true,
 };
 
-/// A `len`-byte buffer for a dispatcher to fill: uninitialized on SIMD builds.
-///
-/// This and [`into_ascii_string`] isolate the one place the SIMD and
-/// scalar-only builds genuinely differ. The SIMD build already contains
-/// `unsafe`, so it skips the zeroing and the UTF-8 validation; the scalar-only
-/// build forbids `unsafe`, so it pays a linear pass for the same result.
-/// [`Engine::encode`] and [`Engine::decode`] stay identical across both.
-#[cfg(all(feature = "std", unsafe_simd))]
-#[inline]
-fn spare(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    // SAFETY: the caller passes `out` straight to a dispatcher, which writes the
-    // whole `len`-byte encode output / the decoded prefix; `encode` reads all of
-    // it and `decode` truncates to the written prefix, so no uninitialized byte
-    // is ever observed.
-    #[allow(clippy::uninit_vec)]
-    unsafe {
-        out.set_len(len);
-    }
-    out
-}
-
-/// A `len`-byte buffer for a dispatcher to fill: zeroed on the safe scalar build.
-#[cfg(all(feature = "std", not(unsafe_simd)))]
+/// A zeroed `len`-byte buffer for a dispatcher to fill.
+#[cfg(feature = "std")]
 #[inline]
 fn spare(len: usize) -> Vec<u8> {
     vec![0u8; len]

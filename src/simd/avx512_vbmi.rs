@@ -385,7 +385,8 @@ fn sfence() {
 /// fall back to the scalar kernel.
 ///
 /// # Safety
-/// `src` must have `left` readable bytes, and `left` must be 1 or 2.
+/// `src` must have `left` readable bytes, `left` must be 1 or 2, and `dst`
+/// must be valid for `room` writable bytes.
 #[inline]
 unsafe fn encode_final_group(
     config: &Config,
@@ -434,7 +435,8 @@ unsafe fn encode_final_group(
 /// On success returns the number of bytes written (1, 2 or 3).
 ///
 /// # Safety
-/// `src` must have four readable characters.
+/// `src` must have four readable characters, and `dst` must be valid for
+/// `room` writable bytes.
 #[inline]
 unsafe fn decode_final_group(
     config: &Config,

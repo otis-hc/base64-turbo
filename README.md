@@ -346,16 +346,15 @@ that cover each other's blind spots.
 | **AVX512-VBMI** | ✅ | ✅ | ✅ | ✅ |
 | **NEON** | ✅ | ✅ | ❌ | ❌ |
 
-* **Kani** proves the kernels don't panic, don't read/write out of bounds, and agree —
-  bytes decoded and inputs rejected alike — with a naive safe-Rust transcription of
-  RFC 4648 (`src/simd/refcodec.rs`), which shares no code with either kernel and is itself
-  pinned to the scalar kernel by a test. For AVX2 and AVX512-VBMI the bounds result holds
-  for *every* input length, by a machine-checked induction over the loop's offset
-  arithmetic.
+* **Kani** checks selected small kernel executions against a naive safe-Rust
+  transcription of RFC 4648 (`src/simd/refcodec.rs`), which shares no code with either
+  kernel and is itself pinned to the scalar kernel by a test. Separate AVX2 and
+  AVX512-VBMI arithmetic proofs establish the loop bounds for every possible Rust slice
+  length without asking the model checker to unwind large loops.
 * **MIRI** catches Undefined Behavior (provenance, alignment, OOB pointer arithmetic,
-  data races) on every distinct code path — single-vector loop, wide unrolled loop,
-  masked tail, scalar tail, non-temporal tier — for Scalar, AVX2 and AVX512-VBMI. Branch
-  coverage, not exhaustive input coverage.
+  data races) at targeted boundaries for the single-vector, wide, masked-tail,
+  scalar-tail and non-temporal tiers. This is path-oriented testing, not exhaustive
+  input or branch coverage.
 * **MSan** rebuilds the standard library with instrumentation
   (`-Z build-std -Z sanitizer=memory`) to confirm we never branch on or emit
   uninitialized memory, which matters given how much AVX512-VBMI masking we do.

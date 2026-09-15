@@ -36,9 +36,9 @@ mod kani_verification_avx512_vbmi {
         NONTEMPORAL_FLOOR,
     };
 
-    /// Largest `len` considered: above `usize::MAX / 4` the unpadded
-    /// `Engine::encoded_len`'s `len * 4` saturates, so the API can't size a buffer.
-    const MAX_LEN: usize = usize::MAX / 4;
+    /// Largest possible Rust slice length. This also keeps every modeled
+    /// offset within `isize`, matching the requirement on real allocations.
+    const MAX_LEN: usize = isize::MAX as usize;
 
     /// A full-width store writes exactly as many bytes as a full-width load
     /// reads; the decoder's quad tier is the only place the distinction shows,

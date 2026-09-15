@@ -43,22 +43,23 @@ pub(crate) fn check_encode(config: &Config, oracle: &impl Engine, encode: Encode
     );
 }
 
-/// Round-trip `len` bytes: oracle-encode, then SIMD-decode back. The decode
-/// buffer carries a margin because every non-VBMI packing store overhangs its
-/// block by 4 bytes; see [`check_decode_exact`] for the tight-buffer variant.
+/// Round-trip `len` bytes: oracle-encode, then SIMD-decode back. The buffer is
+/// exactly the capacity required by the public API, so Miri catches a kernel
+/// store that violates its documented contract.
 pub(crate) fn check_decode(config: &Config, oracle: &impl Engine, decode: DecodeFn, len: usize) {
     let input = bytes(len);
     let encoded = oracle.encode(&input);
-    let mut dst = vec![0u8; len + 64];
+    let capacity = encoded.len().saturating_add(3) / 4 * 3;
+    let mut dst = vec![0u8; capacity];
     let n = unsafe {
         decode(config, encoded.as_bytes(), &mut dst).expect("valid input failed to decode")
     };
     assert_eq!(&dst[..n], &input[..], "decode mismatch at len {len}");
 }
 
-/// Like [`check_decode`] but the buffer is sized to the exact decoded length,
-/// so Miri (and hardware) catch a masked-store overrun by even one byte. Used
-/// by the AVX-512-VBMI masked-store path.
+/// Like [`check_decode`] but stricter: the buffer is sized to the exact decoded
+/// length rather than the public API's conservative estimate. Used by the
+/// AVX-512-VBMI paths, whose stores have no deliberate overlap past that length.
 pub(crate) fn check_decode_exact(
     config: &Config,
     oracle: &impl Engine,

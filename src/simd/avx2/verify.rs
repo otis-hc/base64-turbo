@@ -20,9 +20,9 @@ mod kani_verification_avx2 {
     // rather than restated, so a stride that changes there changes these proofs
     // too. See the README's "Safety & Verification".
 
-    /// Largest `len` considered: above `usize::MAX / 4` the unpadded
-    /// `Engine::encoded_len`'s `len * 4` saturates, so the API can't size a buffer.
-    const MAX_LEN: usize = usize::MAX / 4;
+    /// Largest possible Rust slice length. This also keeps every modeled
+    /// offset within `isize`, matching the requirement on real allocations.
+    const MAX_LEN: usize = isize::MAX as usize;
 
     // Encoder model, mirroring `encode_slice_avx2`.
     use super::super::{
@@ -304,7 +304,7 @@ mod kani_verification_avx2 {
     /// passed. Layer 1 asserts that arithmetic; this makes a round live with it.
     const ENC_KERNEL_LEN: usize = 61;
     /// One single-vector pass + a 4-character scalar tail.
-    const DEC_KERNEL_LEN: usize = 36;
+    const DEC_KERNEL_LEN: usize = 40;
 
     // Guard: a length below its tier's threshold would prove nothing (a past
     // revision silently verified only the scalar fallback). Fail the build.
@@ -852,10 +852,10 @@ mod miri_avx2_coverage {
         ),
         (100, "decode: first wide pass just reachable"),
         (124, "encode: single-tier rounds only"),
-        (219, "encode: one round short of the wide tier"),
-        (220, "encode: wide-tier entry, no single-tier round left"),
-        (244, "encode: one wide pass, then a single-tier round"),
         (292, "decode: two wide passes, then a single-tier pass"),
+        (411, "encode: one round short of the wide tier"),
+        (412, "encode: wide-tier entry, no single-tier round left"),
+        (436, "encode: one wide pass, then a single-tier round"),
         (700, "both: several wide passes plus single-tier rounds"),
     ];
 
@@ -907,16 +907,40 @@ mod miri_avx2_coverage {
         let mut dst = [0u8; 512];
 
         for &(len, bad_at, where_) in &[
-            (36, 31, "single tier"),
+            (40, 31, "single tier"),
             (37, 36, "scalar tail"),
             (260, 0, "wide tier, first lane"),
             (260, 255, "wide tier, last lane"),
-            (292, 288, "wide tier then single tier, last lane"),
+            (292, 287, "wide tier then single tier, last lane"),
         ] {
             let mut input = vec![b'A'; len];
             input[bad_at] = b'$';
             let res = unsafe { decode_slice_avx2(&config, &input, &mut dst) };
             assert!(res.is_err(), "missed invalid byte in {where_}");
+        }
+    }
+
+    /// Exercise the non-temporal specialization and its alignment gate under
+    /// Miri. The production threshold is lowered to 1 KiB under `cfg(miri)`.
+    #[test]
+    fn miri_avx2_non_temporal_tier() {
+        use base64::Engine as _;
+
+        let config = Config {
+            alphabet: crate::alphabet::builtin(false),
+            padding: true,
+        };
+        let input = crate::simd::testutil::bytes(NT_STORE_MIN_LEN + 27);
+        let expected = STANDARD.encode(&input);
+
+        for wanted_alignment in [0usize, 1] {
+            let mut storage = vec![0u8; expected.len() + 16];
+            let base = storage.as_ptr().addr();
+            let aligned = (16 - (base & 15)) & 15;
+            let offset = aligned + wanted_alignment;
+            let dst = &mut storage[offset..offset + expected.len()];
+            unsafe { encode_slice_avx2(&config, &input, dst) };
+            assert_eq!(dst, expected.as_bytes());
         }
     }
 }
@@ -996,17 +1020,37 @@ mod avx2_decode_lut_exhaustive {
     }
 }
 
-/// Covers the encoder's non-temporal store path, which needs an input at least
-/// [`NT_STORE_MIN_LEN`] long and so is out of reach for Miri (and for the length
-/// sweep below). The hazard it guards is `_mm_stream_si128`'s 16-byte alignment
-/// requirement, so the destinations here straddle the alignment gate: only the
-/// 0- and 16-shifted ones can take the path, and all must agree with the oracle.
+/// Covers the real encoder non-temporal instructions on hardware. Miri uses
+/// ordinary stores to check the same path's addressing because it cannot run
+/// `_mm_stream_si128`'s inline assembly.
 #[cfg(test)]
 #[cfg(not(miri))]
 mod avx2_encode_non_temporal {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD as REF_STANDARD, URL_SAFE as REF_URL_SAFE};
+
+    #[test]
+    fn avx2_non_temporal_store_matches_regular_store() {
+        const ROUNDS: usize = ENC_UNROLL;
+        const INPUT_LEN: usize = ENC_ROUND_IN * ROUNDS + (ENC_VEC - ENC_ROUND_IN);
+        const OUTPUT_LEN: usize = ENC_ROUND_OUT * ROUNDS;
+
+        let input = crate::simd::testutil::bytes(INPUT_LEN);
+        let mut regular_storage = vec![0u8; OUTPUT_LEN + 15];
+        let mut stream_storage = vec![0u8; OUTPUT_LEN + 15];
+        let regular_offset = (16 - (regular_storage.as_ptr().addr() & 15)) & 15;
+        let stream_offset = (16 - (stream_storage.as_ptr().addr() & 15)) & 15;
+        let regular = &mut regular_storage[regular_offset..regular_offset + OUTPUT_LEN];
+        let stream = &mut stream_storage[stream_offset..stream_offset + OUTPUT_LEN];
+
+        unsafe {
+            let k = encode_constants_avx2::<false>();
+            encode_wide_avx2::<false, false>(input.as_ptr(), regular.as_mut_ptr(), ROUNDS, &k);
+            encode_wide_avx2::<true, false>(input.as_ptr(), stream.as_mut_ptr(), ROUNDS, &k);
+        }
+        assert_eq!(stream, regular);
+    }
 
     #[test]
     fn avx2_encode_above_non_temporal_threshold() {
