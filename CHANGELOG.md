@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.5.0
 
 ### Changed — breaking
 
@@ -34,6 +34,15 @@ compatible.
   [`cpufeatures`](https://crates.io/crates/cpufeatures), which reads `CPUID`
   directly — and checks `XCR0` for the AVX-512 state as well as the feature
   bits, so a kernel the OS has not enabled is still never selected.
+
+### Fixed
+
+* `Engine::decode_vec` now leaves the destination vector unchanged when decoding
+  fails, instead of leaving its zero-filled scratch space and any partial output
+  appended.
+* The unstable direct AVX2 and NEON APIs now preserve custom-alphabet semantics
+  by falling back to the scalar kernel, instead of silently using the standard
+  alphabet's arithmetic mapping.
 
 ### Internal
 

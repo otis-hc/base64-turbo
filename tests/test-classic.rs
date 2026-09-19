@@ -283,6 +283,12 @@ fn test_convenience_and_append_apis() {
     let mut bytes = b"prefix:".to_vec();
     STANDARD.decode_vec("aGk=", &mut bytes).unwrap();
     assert_eq!(bytes, b"prefix:hi");
+
+    assert_eq!(
+        STANDARD.decode_vec("!!!!", &mut bytes),
+        Err(Error::InvalidCharacter)
+    );
+    assert_eq!(bytes, b"prefix:hi");
 }
 
 // 4. Coverage: BufferTooSmall Error

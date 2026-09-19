@@ -108,6 +108,31 @@ fn standard_chars_via_custom_api_match_builtin() {
     }
 }
 
+#[cfg(all(feature = "unstable", arithmetic_simd))]
+#[test]
+fn direct_arithmetic_kernels_preserve_custom_alphabets() {
+    let input = b"custom alphabet regression";
+    let expected = BCRYPT_PAD.encode(input);
+    let mut encoded = vec![0; BCRYPT_PAD.encoded_len(input.len())];
+    let mut decoded = vec![0; BCRYPT_PAD.decoded_len_estimate(encoded.len())];
+
+    #[cfg(b64_avx2)]
+    if std::is_x86_feature_detected!("avx2") {
+        unsafe { BCRYPT_PAD.encode_avx2(input, &mut encoded) };
+        assert_eq!(encoded, expected.as_bytes());
+        let written = unsafe { BCRYPT_PAD.decode_avx2(&encoded, &mut decoded) }.unwrap();
+        assert_eq!(&decoded[..written], input);
+    }
+
+    #[cfg(b64_neon)]
+    unsafe {
+        BCRYPT_PAD.encode_neon(input, &mut encoded);
+        assert_eq!(encoded, expected.as_bytes());
+        let written = BCRYPT_PAD.decode_neon(&encoded, &mut decoded).unwrap();
+        assert_eq!(&decoded[..written], input);
+    }
+}
+
 #[test]
 fn foreign_characters_are_rejected() {
     // `+` and `/` are absent from the bcrypt alphabet, and `.` from the

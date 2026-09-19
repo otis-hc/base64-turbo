@@ -392,7 +392,7 @@ impl Engine {
     /// # Errors
     ///
     /// Returns [`Error::InvalidLength`] / [`Error::InvalidCharacter`] if `input` is not
-    /// valid Base64.
+    /// valid Base64. `output` is left unchanged on error.
     #[inline]
     #[cfg(feature = "std")]
     pub fn decode_vec<T: AsRef<[u8]>>(&self, input: T, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -400,9 +400,16 @@ impl Engine {
         let start = output.len();
         let estimate = self.decoded_len_estimate(input.len());
         output.resize(start.saturating_add(estimate), 0);
-        let written = Self::decode_slice(self, input, &mut output[start..])?;
-        output.truncate(start + written);
-        Ok(())
+        match Self::decode_slice(self, input, &mut output[start..]) {
+            Ok(written) => {
+                output.truncate(start + written);
+                Ok(())
+            }
+            Err(error) => {
+                output.truncate(start);
+                Err(error)
+            }
+        }
     }
 
     // `&self` (a small Copy `Engine`) is kept by-ref for consistency with the
@@ -518,9 +525,16 @@ impl Engine {
     /// - The caller must ensure the target CPU supports AVX2 at runtime. Running this on a CPU
     ///   without AVX2 causes an illegal instruction crash.
     ///
+    /// Custom alphabets fall back to the scalar kernel because AVX2's character mapping is
+    /// specialized for the two RFC 4648 alphabets.
+    ///
     /// Prefer the safe higher-level APIs (e.g. [`Engine::encode`]) unless you need this bypass.
     #[cfg(all(b64_avx2, feature = "unstable"))]
     pub unsafe fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) {
+        if !self.config.alphabet.has_arithmetic_kernels() {
+            scalar::encode_slice(&self.config, input, dst);
+            return;
+        }
         // SAFETY: Caller must uphold the contracts documented on this function.
         unsafe { simd::encode_slice_avx2(&self.config, input, dst) }
     }
@@ -534,6 +548,9 @@ impl Engine {
     /// - The caller must ensure the target CPU supports AVX2 at runtime. Running this on a CPU
     ///   without AVX2 causes an illegal instruction crash.
     ///
+    /// Custom alphabets fall back to the scalar kernel because AVX2's character mapping is
+    /// specialized for the two RFC 4648 alphabets.
+    ///
     /// Prefer the safe higher-level APIs (e.g. [`Engine::decode`]) unless you need this bypass.
     ///
     /// # Errors
@@ -542,6 +559,9 @@ impl Engine {
     /// valid Base64.
     #[cfg(all(b64_avx2, feature = "unstable"))]
     pub unsafe fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if !self.config.alphabet.has_arithmetic_kernels() {
+            return scalar::decode_slice(&self.config, input, dst);
+        }
         // SAFETY: Caller must uphold the contracts documented on this function.
         unsafe { simd::decode_slice_avx2(&self.config, input, dst) }
     }
@@ -637,9 +657,16 @@ impl Engine {
     ///   - Prefer [`Engine::encoded_len`] to compute it.
     /// - NEON is baseline on `aarch64`, so there is no runtime feature to check.
     ///
+    /// Custom alphabets fall back to the scalar kernel because NEON's character mapping is
+    /// specialized for the two RFC 4648 alphabets.
+    ///
     /// Prefer the safe higher-level APIs (e.g. [`Engine::encode`]) unless you need this bypass.
     #[cfg(all(b64_neon, feature = "unstable"))]
     pub unsafe fn encode_neon(&self, input: &[u8], dst: &mut [u8]) {
+        if !self.config.alphabet.has_arithmetic_kernels() {
+            scalar::encode_slice(&self.config, input, dst);
+            return;
+        }
         // SAFETY: Caller must uphold the contracts documented on this function.
         unsafe { simd::encode_slice_neon(&self.config, input, dst) }
     }
@@ -654,6 +681,9 @@ impl Engine {
     ///   4-byte overhang, so the estimate is sufficient.
     /// - NEON is baseline on `aarch64`, so there is no runtime feature to check.
     ///
+    /// Custom alphabets fall back to the scalar kernel because NEON's character mapping is
+    /// specialized for the two RFC 4648 alphabets.
+    ///
     /// Prefer the safe higher-level APIs (e.g. [`Engine::decode`]) unless you need this bypass.
     ///
     /// # Errors
@@ -662,6 +692,9 @@ impl Engine {
     /// valid Base64.
     #[cfg(all(b64_neon, feature = "unstable"))]
     pub unsafe fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if !self.config.alphabet.has_arithmetic_kernels() {
+            return scalar::decode_slice(&self.config, input, dst);
+        }
         // SAFETY: Caller must uphold the contracts documented on this function.
         unsafe { simd::decode_slice_neon(&self.config, input, dst) }
     }
