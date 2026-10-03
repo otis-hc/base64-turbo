@@ -10,6 +10,12 @@ compatible.
 
 ## Unreleased
 
+### Performance
+
+* `Engine::encode_string` encodes straight into the destination `String`'s
+  buffer instead of into a temporary `String` that it then copied over: one
+  allocation and one copy fewer per call.
+
 ### Fixed
 
 * The unstable raw decoders (`decode_scalar`, `decode_avx2`,
@@ -20,6 +26,8 @@ compatible.
   divisible by 4, which is wrong for unpadded engines.
 * `Alphabet`'s `Debug` output prints its characters as a string rather than
   wrapped in `Ok(..)`.
+* `Alphabet::new` and the README no longer call the accepted characters
+  "printable ASCII", which includes the space that `new` rejects.
 
 ### Internal
 
@@ -32,6 +40,16 @@ compatible.
   validation, and MSan with origin tracking plus debug assertions and overflow
   checks.
 * Comments trimmed throughout; README restructured.
+* The NEON and AVX2 Miri error-detection tests used inputs of invalid length
+  (69, 21, 37), so they passed on `InvalidLength` even if the planted bad byte
+  went undetected. They now use valid lengths, and the AVX2 cases sit in the
+  tiers their labels name. The AVX2 hardware rejection sweep now also probes
+  the single tier.
+* The fuzz target covers `STANDARD_PAD_INDIFFERENT` and
+  `URL_SAFE_PAD_INDIFFERENT`, decoding both the padded and unpadded forms
+  through the safe API and every raw kernel.
+* `direct_arithmetic_kernels_preserve_custom_alphabets` no longer calls the
+  `std`-only `Engine::encode`, so it builds with `unstable` but without `std`.
 
 ## 0.5.0
 

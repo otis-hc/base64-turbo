@@ -79,7 +79,8 @@ pub const URL_SAFE_PAD_INDIFFERENT: Engine = builtin(&alphabet::URL_SAFE_TABLE, 
 #[cfg(all(feature = "std", unsafe_simd))]
 #[inline]
 fn into_ascii_string(bytes: Vec<u8>) -> String {
-    // SAFETY: every alphabet is ASCII (enforced by `Alphabet::new`), hence UTF-8.
+    // SAFETY: `bytes` is a (possibly empty) `String` followed by alphabet
+    // characters and `=`, all ASCII (enforced by `Alphabet::new`), hence UTF-8.
     unsafe { String::from_utf8_unchecked(bytes) }
 }
 
@@ -266,7 +267,12 @@ impl Engine {
     #[inline]
     #[cfg(feature = "std")]
     pub fn encode_string<T: AsRef<[u8]>>(&self, input: T, output: &mut String) {
-        output.push_str(&self.encode(input));
+        let input = input.as_ref();
+        let mut bytes = core::mem::take(output).into_bytes();
+        let start = bytes.len();
+        bytes.resize(start.saturating_add(self.encoded_len(input.len())), 0);
+        self.encode_dispatch(input, &mut bytes[start..]);
+        *output = into_ascii_string(bytes);
     }
 
     /// Decodes `input` and appends the result to `output`.

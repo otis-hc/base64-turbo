@@ -124,7 +124,7 @@ impl Alphabet {
     ///
     /// Returns `None` unless every character is:
     ///
-    /// * printable ASCII (`0x21`..=`0x7E`) — the VBMI decoder relies on it;
+    /// * visible ASCII (`0x21`..=`0x7E`, so no space) — the VBMI decoder relies on it;
     /// * not `=`, which is reserved for padding;
     /// * distinct from the other 63.
     ///

@@ -1397,7 +1397,7 @@ mod avx512_vbmi_hardware_coverage {
                 unsafe { encode_slice_avx512_vbmi(&STD, input, &mut dst[off..]) };
                 assert_eq!(&dst[off..], expected.as_bytes(), "encode {len}, dst+{off}");
 
-                // The decoder gates on characters: `len` of them.
+                // The decoder gates on characters: `len`, rounded down to a group.
                 let plain = &pool[..len / 4 * 3];
                 let encoded = oracle_encode(&STD, plain);
                 let mut out = vec![0u8; plain.len() + off];

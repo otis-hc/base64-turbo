@@ -2,15 +2,16 @@
 use libfuzzer_sys::fuzz_target;
 
 use base64::engine::general_purpose::{
-    STANDARD as REF_STD, STANDARD_NO_PAD as REF_STD_NP,
-    URL_SAFE as REF_URL, URL_SAFE_NO_PAD as REF_URL_NP,
+    STANDARD as REF_STD, STANDARD_NO_PAD as REF_STD_NP, STANDARD_PAD_INDIFFERENT as REF_STD_PI,
+    URL_SAFE as REF_URL, URL_SAFE_NO_PAD as REF_URL_NP, URL_SAFE_PAD_INDIFFERENT as REF_URL_PI,
 };
 use base64::Engine as _;
 
 use base64_turbo::{
     Engine, Error,
     STANDARD as TURBO_STD, STANDARD_NO_PAD as TURBO_STD_NP,
-    URL_SAFE as TURBO_URL, URL_SAFE_NO_PAD as TURBO_URL_NP,
+    STANDARD_PAD_INDIFFERENT as TURBO_STD_PI, URL_SAFE as TURBO_URL,
+    URL_SAFE_NO_PAD as TURBO_URL_NP, URL_SAFE_PAD_INDIFFERENT as TURBO_URL_PI,
 };
 
 /// True when the host implements every subset the VBMI kernel issues. All three
@@ -28,13 +29,18 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Select one of the four configurations based on the first byte
-    let config_idx = (data[0] % 4) as usize;
-    let turbo_engines: [&Engine; 4] = [&TURBO_STD, &TURBO_STD_NP, &TURBO_URL, &TURBO_URL_NP];
-    let ref_engines: [&base64::engine::GeneralPurpose; 4] = [&REF_STD, &REF_STD_NP, &REF_URL, &REF_URL_NP];
+    // Select one of the six configurations based on the first byte
+    let config_idx = (data[0] % 6) as usize;
+    let turbo_engines: [&Engine; 6] = [
+        &TURBO_STD, &TURBO_STD_NP, &TURBO_URL, &TURBO_URL_NP, &TURBO_STD_PI, &TURBO_URL_PI,
+    ];
+    let ref_engines: [&base64::engine::GeneralPurpose; 6] = [
+        &REF_STD, &REF_STD_NP, &REF_URL, &REF_URL_NP, &REF_STD_PI, &REF_URL_PI,
+    ];
 
     let engine = turbo_engines[config_idx];
     let ref_engine = ref_engines[config_idx];
+    let pad_indifferent = config_idx >= 4;
 
     let payload = &data[1..];
 
@@ -46,6 +52,15 @@ fuzz_target!(|data: &[u8]| {
     // Round-trip valid encoded data (tests allocating .decode on valid input)
     let decoded = engine.decode(&encoded_turbo).unwrap();
     assert_eq!(decoded.as_slice(), payload);
+
+    // Pad-indifferent engines encode padded but must also take the unpadded form.
+    // Arbitrary input is not compared with the reference: its `Indifferent`
+    // mode also accepts partial padding (`Zg=`), which turbo rejects.
+    let unpadded = encoded_turbo.trim_end_matches('=').as_bytes();
+    if pad_indifferent {
+        assert_eq!(ref_engine.decode(unpadded).unwrap(), payload);
+        assert_eq!(engine.decode(unpadded).unwrap(), payload);
+    }
 
     // 2. Slice APIs (.encode_slice / .decode_slice)
     let enc_len = engine.encoded_len(payload.len());
@@ -117,6 +132,13 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(&out_dec[..written], payload, concat!($name, ": decode mismatch"));
             }
 
+            if pad_indifferent && !unpadded.is_empty() {
+                let mut out_dec = vec![0u8; engine.decoded_len_estimate(unpadded.len())];
+                let written = unsafe { engine.$decode(unpadded, &mut out_dec) }
+                    .expect(concat!($name, ": unpadded input failed to decode"));
+                assert_eq!(&out_dec[..written], payload, concat!($name, ": unpadded decode mismatch"));
+            }
+
             if !payload.is_empty() {
                 let mut out_dec = vec![0u8; arbitrary_dec_est];
                 // Arbitrary bytes: any result is acceptable, a panic or an
@@ -141,6 +163,13 @@ fuzz_target!(|data: &[u8]| {
             .expect("scalar: valid input failed to decode");
         assert_eq!(written, payload.len(), "scalar: decoded length mismatch");
         assert_eq!(&out_dec[..written], payload, "scalar: decode mismatch");
+    }
+
+    if pad_indifferent && !unpadded.is_empty() {
+        let mut out_dec = vec![0u8; engine.decoded_len_estimate(unpadded.len())];
+        let written = engine.decode_scalar(unpadded, &mut out_dec)
+            .expect("scalar: unpadded input failed to decode");
+        assert_eq!(&out_dec[..written], payload, "scalar: unpadded decode mismatch");
     }
 
     if !payload.is_empty() {

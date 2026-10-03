@@ -56,7 +56,8 @@ fn random_bytes(len: usize) -> Vec<u8> {
 
 /// Lengths spanning every dispatch tier: the scalar-only shorts and the
 /// AVX-512 masked/single/quad boundaries, plus — off Miri, where they would
-/// take hours — a size past the non-temporal store threshold.
+/// take hours — sizes past the non-temporal floor. The runtime gate scales
+/// with the LLC, so these do not necessarily stream.
 fn lengths() -> Vec<usize> {
     let mut lengths = vec![0, 1, 2, 3, 4, 5, 47, 48, 49, 63, 64, 65, 191, 192, 193, 259];
     if !cfg!(miri) {
@@ -112,14 +113,14 @@ fn standard_chars_via_custom_api_match_builtin() {
 #[test]
 fn direct_arithmetic_kernels_preserve_custom_alphabets() {
     let input = b"custom alphabet regression";
-    let expected = BCRYPT_PAD.encode(input);
+    let expected = encode(&BCRYPT_PAD, input);
     let mut encoded = vec![0; BCRYPT_PAD.encoded_len(input.len())];
     let mut decoded = vec![0; BCRYPT_PAD.decoded_len_estimate(encoded.len())];
 
     #[cfg(b64_avx2)]
     if std::is_x86_feature_detected!("avx2") {
         unsafe { BCRYPT_PAD.encode_avx2(input, &mut encoded) };
-        assert_eq!(encoded, expected.as_bytes());
+        assert_eq!(encoded, expected);
         let written = unsafe { BCRYPT_PAD.decode_avx2(&encoded, &mut decoded) }.unwrap();
         assert_eq!(&decoded[..written], input);
     }
@@ -127,7 +128,7 @@ fn direct_arithmetic_kernels_preserve_custom_alphabets() {
     #[cfg(b64_neon)]
     unsafe {
         BCRYPT_PAD.encode_neon(input, &mut encoded);
-        assert_eq!(encoded, expected.as_bytes());
+        assert_eq!(encoded, expected);
         let written = BCRYPT_PAD.decode_neon(&encoded, &mut decoded).unwrap();
         assert_eq!(&decoded[..written], input);
     }

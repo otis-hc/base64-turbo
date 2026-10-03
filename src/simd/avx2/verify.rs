@@ -748,7 +748,7 @@ mod miri_avx2_coverage {
         (99, "decode: single-tier passes only"),
         (100, "decode: first wide pass just reachable"),
         (124, "encode: single-tier rounds only"),
-        (292, "decode: two wide passes, then a single-tier pass"),
+        (250, "decode: two wide passes, then single-tier passes"),
         (411, "encode: one round short of the wide tier"),
         (412, "encode: wide-tier entry, no single-tier round left"),
         (436, "encode: one wide pass, then a single-tier round"),
@@ -773,10 +773,10 @@ mod miri_avx2_coverage {
         let mut dst = [0u8; 512];
         for &(len, bad_at, tier) in &[
             (40, 31, "single tier"),
-            (37, 36, "scalar tail"),
+            (40, 36, "scalar tail"),
             (260, 0, "wide tier, first lane"),
-            (260, 255, "wide tier, last lane"),
-            (292, 287, "wide tier then single tier, last lane"),
+            (260, 127, "wide tier, last lane"),
+            (296, 287, "wide tier then single tier, last lane"),
         ] {
             let mut input = vec![b'A'; len];
             input[bad_at] = b'$';
@@ -869,7 +869,7 @@ mod avx2_hardware_coverage {
                 &config,
                 decode_slice_avx2,
                 700,
-                &[0, 1, 31, 127, 128, 500, 895, 935],
+                &[0, 1, 31, 127, 128, 500, 895, 927, 935],
             );
         }
     }

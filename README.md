@@ -48,7 +48,7 @@ assert_eq!(&dec_buf[..dec_len], input);
 
 ## Custom Alphabets
 
-Any 64 distinct printable ASCII characters except `=` work. `Alphabet::new` is a
+Any 64 distinct visible ASCII characters (`!` to `~`) except `=` work. `Alphabet::new` is a
 `const fn`, so its ~12 KiB of tables are built at compile time:
 
 ```rust
@@ -207,7 +207,9 @@ tools check them instead of review alone:
 * **MIRI on AVX-512** substitutes the three VBMI byte permutes with Intel-pseudocode models,
   and treats streaming stores as plain stores. Their alignment rests on the Kani proofs
   plus a runtime re-check.
-* **The intrinsic models** are line-by-line transcriptions of the Intel Intrinsics Guide.
+* **The intrinsic models** are line-by-line transcriptions of the Intel Intrinsics Guide,
+  except `TernaryOP`, whose 256-arm table the guide abbreviates; it is reconstructed and
+  checked against the arms the guide prints.
   `avx2_stub_equivalence` and `avx512_vbmi_stub_equivalence` check them against real
   instructions, but only on hosts with the instruction set. GitHub runners often lack
   AVX-512 VBMI, so a green CI run may not have executed one.
@@ -246,7 +248,7 @@ unsafe.
 * **[Daniel Lemire](https://github.com/lemire) and Wojciech Muła —
   [`lemire/fastbase64`](https://github.com/lemire/fastbase64) (BSD-2-Clause).** Independent
   documentation of the same decode algorithm (by Muła, with `@aqrit`'s `+`/`/` trick).
-* **[`base64-simd`](https://crates.io/crates/base64-simd) (MIT).** A reference for insparation.
+* **[`base64-simd`](https://crates.io/crates/base64-simd) (MIT).** A reference for inspiration.
 
 ## License
 

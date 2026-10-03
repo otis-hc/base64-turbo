@@ -49,10 +49,10 @@ mod miri_neon_coverage {
     fn miri_neon_decode_error_detection() {
         let mut dst = [0u8; 128];
         for &(len, bad_at, tier) in &[
-            (69, 0, "quad tier, first byte"),
-            (69, 63, "quad tier, last lane"),
-            (21, 15, "single tier"),
-            (21, 20, "scalar tail"),
+            (72, 0, "quad tier, first byte"),
+            (72, 63, "quad tier, last lane"),
+            (24, 15, "single tier"),
+            (24, 20, "scalar tail"),
         ] {
             let mut input = vec![b'A'; len];
             input[bad_at] = b'$';
