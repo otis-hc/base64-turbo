@@ -1,12 +1,8 @@
-//! NEON backend.
+//! NEON kernels, dispatched at compile time (NEON is baseline on `aarch64`).
 //!
-//! Dispatched at compile time: NEON is baseline on `aarch64`, so there is no
-//! runtime feature to detect and no scalar-only build to fall back from. Like
-//! the AVX2 kernel it derives characters arithmetically from the RFC 4648
-//! layout and so cannot serve a custom [`Alphabet`](crate::Alphabet).
-//!
-//! A few of the x86 primitives the algorithm is written against have no direct
-//! NEON equivalent; the helpers at the top of this file supply them.
+//! Characters are mapped arithmetically from the RFC 4648 layout, so custom
+//! alphabets are routed to scalar by the dispatcher. The helpers below stand in
+//! for x86 primitives NEON lacks.
 
 use crate::{Config, Error};
 
@@ -21,13 +17,10 @@ use core::arch::aarch64::{
     vshrn_n_u32, vshrq_n_u8, vst1q_u8,
 };
 
-// Verification: the Miri coverage suite. NEON has no Kani proofs and no
-// hardware equivalence suite -- see the README's "Safety & Verification".
-#[cfg(all(test, miri))]
+#[cfg(test)]
 mod verify;
 
-/// Unsigned multiply-high for u16x8. NEON has no `mulhi_u16`, so emulate it
-/// with a widening multiply and narrowing shift.
+/// `_mm_mulhi_epu16`.
 #[inline]
 unsafe fn vmulhq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
     unsafe {
@@ -37,8 +30,7 @@ unsafe fn vmulhq_u16(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
     }
 }
 
-/// Equivalent of `_mm_maddubs_epi16`: widen u8*s8 to s16, then pairwise-add
-/// adjacent lanes to `[a0*b0+a1*b1, ...]`.
+/// `_mm_maddubs_epi16`.
 #[inline]
 unsafe fn vmaddubs_s16(a: uint8x16_t, b: int8x16_t) -> int16x8_t {
     unsafe {
@@ -48,7 +40,7 @@ unsafe fn vmaddubs_s16(a: uint8x16_t, b: int8x16_t) -> int16x8_t {
     }
 }
 
-/// Equivalent of `_mm_madd_epi16`: pairwise s16*s16 multiply-add into s32.
+/// `_mm_madd_epi16`.
 #[inline]
 unsafe fn vmadd_s32(a: int16x8_t, b: int16x8_t) -> int32x4_t {
     unsafe {
@@ -58,8 +50,6 @@ unsafe fn vmadd_s32(a: int16x8_t, b: int16x8_t) -> int32x4_t {
     }
 }
 
-// NEON encoder.
-
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice: &mut [u8]) {
     let len = input.len();
@@ -67,13 +57,12 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
     let dst_start = dst_slice.as_mut_ptr();
     let mut dst = dst_start;
 
-    // Shuffle: rearrange 12 input bytes into positions for 6-bit extraction
     let shuffle = unsafe {
         let s: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];
         vld1q_u8(s.as_ptr())
     };
 
-    // Multipliers for shift-via-multiply (same constants as AVX2)
+    // Shift-by-multiply constants for the 6-bit field extraction.
     let mul_right_shift: uint16x8_t = unsafe {
         let m: [u16; 8] = [
             0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400,
@@ -90,7 +79,6 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
     let mask_lo_6bits = vdupq_n_u16(0x003F);
     let mask_hi_6bits = vdupq_n_u16(0x3F00);
 
-    // Character mapping constants
     let offset_base = vdupq_n_s8(65); // 'A'
     let set_25 = vdupq_n_s8(25);
     let delta_lower = vdupq_n_s8(6);
@@ -109,10 +97,9 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
         vld1q_s8(l.as_ptr())
     };
 
-    // Encode one 128-bit vector: 12 input bytes -> 16 output bytes.
+    // 12 input bytes -> 16 characters.
     macro_rules! encode_vec {
         ($in_vec:expr) => {{
-            // Shuffle, then extract the 6-bit indices via multiply-shift.
             let v = vqtbl1q_u8($in_vec, shuffle);
             let v_u16 = vreinterpretq_u16_u8(v);
             let lo = vmulq_u16(v_u16, mul_left_shift);
@@ -122,7 +109,7 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
                 vandq_u16(hi, mask_lo_6bits),
             ));
 
-            // Map indices -> characters branchlessly, then fix digits/+//.
+            // 'A' + index, +6 for lowercase, then a LUT fixes digits, 62 and 63.
             let indices_s8 = vreinterpretq_s8_u8(indices_u8);
             let mut char_val = vaddq_s8(indices_s8, offset_base);
             let gt25 = vcgtq_s8(indices_s8, set_25);
@@ -133,7 +120,7 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
         }};
     }
 
-    // Quad tier: 48 input bytes -> 64 output.
+    // Each 16-byte load consumes 12, so stop 4 short of the end.
     let safe_len_48 = len.saturating_sub(4);
     let aligned_len_48 = safe_len_48 - (safe_len_48 % 48);
     let src_end_48 = unsafe { src.add(aligned_len_48) };
@@ -153,7 +140,6 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
         dst = unsafe { dst.add(64) };
     }
 
-    // Single tier: 12 input bytes -> 16 output.
     let safe_len_12 = len.saturating_sub(4);
     let aligned_len_12 = safe_len_12 - (safe_len_12 % 12);
     let src_end_12 = unsafe { input.as_ptr().add(aligned_len_12) };
@@ -170,10 +156,6 @@ pub(crate) unsafe fn encode_slice_neon(config: &Config, input: &[u8], dst_slice:
     unsafe { super::tail::encode(config, input, src, dst_slice, dst_off) };
 }
 
-// NEON decoder.
-
-/// Precomputed NEON decode constants, factored out of [`decode_slice_neon`]
-/// only to keep its body under clippy's line-count threshold.
 struct DecodeConstantsNeon {
     lut_hi_nibble: int8x16_t,
     sym_62: uint8x16_t,
@@ -194,13 +176,12 @@ struct DecodeConstantsNeon {
 
 #[target_feature(enable = "neon")]
 unsafe fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
-    // High-nibble LUT for character → index offset
+    // ASCII -> index delta by high nibble; 62 and 63 get a fixup below.
     let lut_hi_nibble = unsafe {
         let l: [i8; 16] = [0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0];
         vld1q_s8(l.as_ptr())
     };
 
-    // Special character handling
     let (char_62, char_63) = if config.alphabet.is_url_safe() {
         (b'-', b'_')
     } else {
@@ -217,7 +198,6 @@ unsafe fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
     let delta_62 = vdupq_n_s8(fix_62);
     let delta_63 = vdupq_n_s8(fix_63);
 
-    // Range validation constants
     let range_0 = vdupq_n_u8(b'0');
     let range_9_end = vdupq_n_u8(b'9');
     let range_a = vdupq_n_u8(b'A');
@@ -225,7 +205,7 @@ unsafe fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
     let range_lower_start = vdupq_n_u8(b'a');
     let range_lower_end = vdupq_n_u8(b'z');
 
-    // Packing constants (same as x86 PACK_L1/L2/SHUFFLE but 128-bit)
+    // 128-bit versions of the x86 `PACK_*` constants.
     let pack_l1 = unsafe {
         let p: [i8; 16] = [
             0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01,
@@ -273,12 +253,8 @@ pub(crate) unsafe fn decode_slice_neon(
     input: &[u8],
     dst_slice: &mut [u8],
 ) -> Result<usize, Error> {
-    // Trailing margin: no vector pass may start unless at least this many
-    // characters remain after it. `pack_and_store!` writes a full 16-byte
-    // vector but only 12 bytes are logical output, so the smallest possible
-    // tail -- exactly 4 leftover characters -- would let that overhang write
-    // past the destination's estimated capacity. One extra byte of margin
-    // keeps a real tail always wide enough to absorb it.
+    // Characters every pass leaves after itself, so the tail covers the
+    // 4-byte overhang of `pack_and_store!` within `decoded_len_estimate`.
     const DEC_LEAD: usize = 5;
 
     let len = input.len();
@@ -304,15 +280,13 @@ pub(crate) unsafe fn decode_slice_neon(
         mask_hi_nibble,
     } = unsafe { decode_constants_neon(config) };
 
-    // Validate + decode one 128-bit vector.
+    // Returns the indices and a nonzero byte if any character is invalid.
     macro_rules! decode_vec {
         ($input_vec:expr) => {{
-            // High nibble picks the index offset from the LUT.
             let hi = vandq_u8(vshrq_n_u8($input_vec, 4), mask_hi_nibble);
             let offset = vqtbl1q_s8(lut_hi_nibble, hi);
             let mut indices = vaddq_s8(vreinterpretq_s8_u8($input_vec), offset);
 
-            // Fixups for the two special characters.
             let mask_62 = vceqq_u8($input_vec, sym_62);
             let mask_63 = vceqq_u8($input_vec, sym_63);
             let fix = vorrq_s8(
@@ -321,7 +295,6 @@ pub(crate) unsafe fn decode_slice_neon(
             );
             indices = vaddq_s8(indices, fix);
 
-            // Valid iff the byte is a symbol, digit, upper, or lower letter.
             let is_sym = vorrq_u8(mask_62, mask_63);
             let is_num = vandq_u8(
                 vcgeq_u8($input_vec, range_0),
@@ -334,15 +307,13 @@ pub(crate) unsafe fn decode_slice_neon(
             );
             let is_valid = vorrq_u8(is_sym, vorrq_u8(is_num, vorrq_u8(is_upper, is_lower)));
 
-            // Reduce the per-byte "not valid" mask; nonzero means an error.
             let err_any = vmaxvq_u8(vmvnq_u8(is_valid));
 
             (vreinterpretq_u8_s8(indices), err_any)
         }};
     }
 
-    // Pack 6-bit indices to bytes: maddubs, madd, then shuffle out 3 bytes per
-    // 4-byte lane. Writes 16 bytes; the high 4 are overwritten next iteration.
+    // Writes 16 bytes for 12 of output; the extra 4 are overwritten next.
     macro_rules! pack_and_store {
         ($indices:expr, $dst_ptr:expr) => {{
             let m = unsafe { vmaddubs_s16($indices, pack_l1) };
@@ -352,7 +323,6 @@ pub(crate) unsafe fn decode_slice_neon(
         }};
     }
 
-    // Quad tier: 64 input bytes -> 48 output.
     let safe_len_64 = len.saturating_sub(DEC_LEAD);
     let aligned_len_64 = safe_len_64 - (safe_len_64 % 64);
     let src_end_64 = unsafe { src.add(aligned_len_64) };
@@ -381,7 +351,6 @@ pub(crate) unsafe fn decode_slice_neon(
         dst = unsafe { dst.add(48) };
     }
 
-    // Single tier: 16 input bytes -> 12 output.
     let safe_len_16 = len.saturating_sub(DEC_LEAD);
     let aligned_len_16 = safe_len_16 - (safe_len_16 % 16);
     let src_end_16 = unsafe { input.as_ptr().add(aligned_len_16) };

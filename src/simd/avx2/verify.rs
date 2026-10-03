@@ -1,6 +1,5 @@
-//! AVX2 verification: Kani proofs, Intel-pseudocode intrinsic model stubs,
-//! the model/hardware equivalence check, and the Miri + hardware coverage
-//! suites. Split out of the production module purely to keep it lean.
+//! AVX2 verification: Kani proofs, the Intel-pseudocode intrinsic models, and
+//! the Miri and hardware test suites.
 
 use super::*;
 
@@ -14,14 +13,11 @@ mod kani_verification_avx2 {
     #[allow(unused_imports)]
     use super::intrinsic_models as m;
 
-    // Layer 1 — index proofs: reason over a symbolic `len` and an arbitrary
-    // iteration index (no vectors), giving an induction (base/step/exit) that
-    // covers all N cheaply. Every stride is imported from the kernel module
-    // rather than restated, so a stride that changes there changes these proofs
-    // too. See the README's "Safety & Verification".
+    // Layer 1, index proofs: a symbolic `len` and an arbitrary iteration, as an
+    // induction (base/step/exit) over every length. Strides are imported from
+    // the kernel, never restated.
 
-    /// Largest possible Rust slice length. This also keeps every modeled
-    /// offset within `isize`, matching the requirement on real allocations.
+    /// Largest slice length; keeps every modeled offset within `isize`.
     const MAX_LEN: usize = isize::MAX as usize;
 
     // Encoder model, mirroring `encode_slice_avx2`.
@@ -198,8 +194,7 @@ mod kani_verification_avx2 {
         TURBO_STANDARD.decoded_len_estimate(len)
     }
 
-    /// The `aligned_len_128` / `aligned_len_32` loop windows (from the
-    /// `saturating_sub(4)` margin that keeps a 32-byte load in bounds).
+    /// The wide and single-vector loop windows.
     fn dec_windows(len: usize) -> (usize, usize) {
         let safe = len.saturating_sub(DEC_LEAD);
         (safe - safe % DEC_WIDE_IN, safe - safe % DEC_BLOCK_IN)
@@ -271,8 +266,7 @@ mod kani_verification_avx2 {
         );
     }
 
-    /// Exit case: whatever the loops leave fits the space the caller
-    /// guaranteed, so the scalar decoder cannot overrun it.
+    /// Exit case: what the loops leave fits the caller's buffer.
     #[kani::proof]
     fn check_dec_tail_handoff() {
         let len: usize = kani::any();
@@ -292,22 +286,17 @@ mod kani_verification_avx2 {
         );
     }
 
-    // Layer 2 — kernel proofs: run the real code over symbolic bytes (character
-    // mapping, validation LUTs, panic freedom). Layer 1 owns the loop
-    // arithmetic, so each reaches its kernel once. Buffers are the exact
-    // public-API capacities, so any real overrun fails.
+    // Layer 2, kernel proofs: the real code over symbolic bytes, against the
+    // `refcodec` oracle. Layer 1 owns the loop arithmetic, so each tier is
+    // reached once. Buffers are the exact public-API capacities.
 
-    /// The permuted first round, *one steady-state round*, and a 13-byte scalar
-    /// tail. The second round is the point: at 37 bytes `rounds` is 1, so
-    /// `encode_rounds_avx2` never ran and nothing executed the steady-state
-    /// `src[24n-4 .. 24n+20]` window — a wrong per-round stride would have
-    /// passed. Layer 1 asserts that arithmetic; this makes a round live with it.
+    /// The permuted first round, one steady-state round, and a 13-byte scalar
+    /// tail. Without the second round the steady-state stride never runs.
     const ENC_KERNEL_LEN: usize = 61;
     /// One single-vector pass + a 4-character scalar tail.
     const DEC_KERNEL_LEN: usize = 40;
 
-    // Guard: a length below its tier's threshold would prove nothing (a past
-    // revision silently verified only the scalar fallback). Fail the build.
+    // A length below its tier's threshold would only verify scalar.
     const _: () = assert!(
         ENC_KERNEL_LEN >= ENC_LOAD
             && (ENC_KERNEL_LEN - ENC_LEAD) / ENC_ROUND_IN >= 2
@@ -319,9 +308,7 @@ mod kani_verification_avx2 {
         (DEC_KERNEL_LEN - DEC_LEAD) / DEC_BLOCK_IN == 1,
         "DEC_KERNEL_LEN must run one single-vector decode pass"
     );
-    // A length that is not a multiple of 4 can only ever decode to `Err` under a
-    // padded config, which would make the `Ok` half of the equivalence proof
-    // below vacuous.
+    // Otherwise every input is `Err` under a padded config and the proof is vacuous.
     const _: () = assert!(
         DEC_KERNEL_LEN % 4 == 0,
         "DEC_KERNEL_LEN must be able to decode successfully"
@@ -331,12 +318,8 @@ mod kani_verification_avx2 {
     const ENC_KERNEL_DEC_CAP: usize = TURBO_STANDARD.decoded_len_estimate(ENC_KERNEL_CAP);
     const DEC_KERNEL_CAP: usize = TURBO_STANDARD.decoded_len_estimate(DEC_KERNEL_LEN);
 
-    /// The vectorized encoder agrees with [`refcodec`] — RFC 4648 §4 written out
-    /// straight — on every input of [`ENC_KERNEL_LEN`] bytes. `url_safe` is a
-    /// parameter (not symbolic) since it only selects constant LUTs.
-    ///
-    /// Stronger than the round-trip this replaced, which cannot see an encode
-    /// bug the decoder inverts.
+    /// The encoder agrees with [`refcodec`] on every input of [`ENC_KERNEL_LEN`]
+    /// bytes. `url_safe` only selects constants, so it is not symbolic.
     fn encode_matches_ref(url_safe: bool) {
         let alphabet = crate::alphabet::builtin(url_safe);
         let config = Config {
@@ -354,13 +337,11 @@ mod kani_verification_avx2 {
         assert_eq!(simd_out, ref_out, "kernel disagrees with RFC 4648");
     }
 
-    /// `Decode(Encode(x)) == x` over every input of [`ENC_KERNEL_LEN`] bytes.
+    /// `decode(encode(x)) == x` over every input of [`ENC_KERNEL_LEN`] bytes.
     ///
-    /// **Not in `verification.yml`, deliberately.** The decoder's input is the
-    /// *encoder's* symbolic output, so CBMC carries the whole encode expression
-    /// tree through a second kernel instead of starting from free bytes. The
-    /// `matches_ref` harnesses cover both directions more cheaply and more
-    /// strictly; run this by hand when either kernel changes shape.
+    /// Not in `verification.yml`: carrying the encoder's symbolic output
+    /// through the decoder is far costlier than the `matches_ref` harnesses,
+    /// which are also stronger. Run by hand when either kernel changes shape.
     fn roundtrip_kernel(url_safe: bool) {
         let config = Config {
             alphabet: crate::alphabet::builtin(url_safe),
@@ -380,72 +361,31 @@ mod kani_verification_avx2 {
         }
     }
 
-    #[kani::proof]
-    #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
-    #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
-    #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
-    #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
-    #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
-    #[kani::stub(_mm256_mullo_epi16, m::_mm256_mullo_epi16_stub)]
-    #[kani::stub(_mm256_permutevar8x32_epi32, m::_mm256_permutevar8x32_epi32_stub)]
-    fn check_avx2_encode_matches_ref_standard() {
-        encode_matches_ref(false);
+    /// A Kani proof with every intrinsic the kernels use replaced by its model.
+    macro_rules! kernel_proof {
+        ($(#[$attr:meta])* fn $name:ident() $body:block) => {
+            $(#[$attr])*
+            #[kani::proof]
+            #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
+            #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
+            #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
+            #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
+            #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
+            #[kani::stub(_mm256_mullo_epi16, m::_mm256_mullo_epi16_stub)]
+            #[kani::stub(_mm256_permutevar8x32_epi32, m::_mm256_permutevar8x32_epi32_stub)]
+            fn $name() $body
+        };
     }
 
-    #[kani::proof]
-    #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
-    #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
-    #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
-    #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
-    #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
-    #[kani::stub(_mm256_mullo_epi16, m::_mm256_mullo_epi16_stub)]
-    #[kani::stub(_mm256_permutevar8x32_epi32, m::_mm256_permutevar8x32_epi32_stub)]
-    fn check_avx2_encode_matches_ref_url_safe() {
-        encode_matches_ref(true);
-    }
+    kernel_proof! { fn check_avx2_encode_matches_ref_standard() { encode_matches_ref(false); } }
+    kernel_proof! { fn check_avx2_encode_matches_ref_url_safe() { encode_matches_ref(true); } }
+    kernel_proof! { fn check_avx2_roundtrip_standard() { roundtrip_kernel(false); } }
+    kernel_proof! { fn check_avx2_roundtrip_url_safe() { roundtrip_kernel(true); } }
 
-    #[kani::proof]
-    #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
-    #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
-    #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
-    #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
-    #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
-    #[kani::stub(_mm256_mullo_epi16, m::_mm256_mullo_epi16_stub)]
-    #[kani::stub(_mm256_permutevar8x32_epi32, m::_mm256_permutevar8x32_epi32_stub)]
-    fn check_avx2_roundtrip_standard() {
-        roundtrip_kernel(false);
-    }
-
-    #[kani::proof]
-    #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
-    #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
-    #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
-    #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
-    #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
-    #[kani::stub(_mm256_mullo_epi16, m::_mm256_mullo_epi16_stub)]
-    #[kani::stub(_mm256_permutevar8x32_epi32, m::_mm256_permutevar8x32_epi32_stub)]
-    fn check_avx2_roundtrip_url_safe() {
-        roundtrip_kernel(true);
-    }
-
-    /// The vectorized decoder agrees with [`refcodec`] on every 36-character
-    /// input, which is strictly stronger than the panic-freedom this harness
-    /// used to prove: it pins *rejection* as well, over all 256 values in every
-    /// lane at once.
-    ///
-    /// Error *kinds* are deliberately not compared. The two decoders reach a bad
-    /// input at different points — the vector path ORs every lane's verdict into
-    /// one accumulator and reports it before the scalar tail ever runs, so an
-    /// input that is both mis-sized and mis-charactered can legitimately be
-    /// `InvalidLength` for one and `InvalidCharacter` for the other. Rejecting
-    /// it at all is the contract.
-    #[kani::proof]
-    #[kani::stub(_mm256_shuffle_epi8, m::_mm256_shuffle_epi8_stub)]
-    #[kani::stub(_mm256_subs_epu8, m::_mm256_subs_epu8_stub)]
-    #[kani::stub(_mm256_testz_si256, m::_mm256_testz_si256_stub)]
-    #[kani::stub(_mm256_maddubs_epi16, m::_mm256_maddubs_epi16_stub)]
-    #[kani::stub(_mm256_madd_epi16, m::_mm256_madd_epi16_stub)]
-    fn check_avx2_decode_matches_ref() {
+    /// The decoder agrees with [`refcodec`] on every [`DEC_KERNEL_LEN`]-character
+    /// input, rejections included. Error variants are not compared: the vector
+    /// path reports characters before the tail sees the length.
+    fn decode_matches_ref() {
         let alphabet = crate::alphabet::builtin(kani::any());
         let config = Config {
             alphabet,
@@ -453,56 +393,25 @@ mod kani_verification_avx2 {
         };
         let input: [u8; DEC_KERNEL_LEN] = kani::any();
 
-        // Both sized as the public API sizes them, so a real overrun still fails.
         let mut simd_out = [0u8; DEC_KERNEL_CAP];
         let mut ref_out = [0u8; DEC_KERNEL_CAP];
 
         let simd = unsafe { decode_slice_avx2(&config, &input, &mut simd_out) };
-        let expected = refcodec::decode(alphabet, &input, &mut ref_out);
-
-        match expected {
+        match refcodec::decode(alphabet, &input, &mut ref_out) {
             Ok(n) => {
                 assert_eq!(simd, Ok(n), "kernel rejected a valid encoding");
-                assert_eq!(
-                    &simd_out[..n],
-                    &ref_out[..n],
-                    "kernel decoded to bytes RFC 4648 does not"
-                );
+                assert_eq!(&simd_out[..n], &ref_out[..n], "kernel decoded differently");
             }
             Err(_) => assert!(simd.is_err(), "kernel accepted an invalid encoding"),
         }
     }
+
+    kernel_proof! { fn check_avx2_decode_matches_ref() { decode_matches_ref(); } }
 }
 
-/// Rust models of every AVX2 intrinsic the kernels use, for the Kani proofs.
-///
-/// Each is a transcription of the `<operation>` pseudocode published in the Intel
-/// Intrinsics Guide (data version 3.6.9), quoted line for line in the comments
-/// with the Rust statement it became directly beneath it. Nothing is
-/// paraphrased, condensed or "improved": if Intel writes a branch where a
-/// ternary would do, so does the model, because the comments are the
-/// specification these proofs are checked against and a reader has to be able to
-/// diff them against the guide symbol by symbol.
-///
-/// One systematic departure, and only one. Intel addresses vectors by **bit**
-/// offset — `i := j*8`, then `dst[i+7:i]` for the byte at that offset. Rust
-/// indexes bytes, so every transcription keeps Intel's bit-offset variables
-/// verbatim and divides by 8 at the point of access (`dst[i / 8]`). Where Intel
-/// addresses an individual bit, [`bit`] does it. Lines carrying no Intel text
-/// are marked `NOTE:`.
 #[cfg(any(kani, test))]
-// Every consumer of this module is invisible to rustc's dead-code pass: the
-// Kani proofs reach the models through `#[kani::stub(...)]` attribute
-// arguments, and a Miri build reaches the real instructions instead of these.
-// So which models look "used" depends on which harness is being compiled, and
-// the answer is never the whole set.
 #[allow(dead_code)]
 #[allow(non_snake_case)]
-// These are all "the transcription is more literal than idiomatic Rust would
-// be" lints: Intel writes a late-initialized `IF/ELSE/FI` where Rust would use
-// an `if` expression, and a plain `RETURN` where Rust would use a tail
-// expression. Following the pseudocode is the point, so they are turned off
-// rather than the transcriptions being reshaped to satisfy them.
 #[allow(
     clippy::cast_lossless,
     clippy::cast_possible_truncation,
@@ -733,10 +642,8 @@ pub(super) mod intrinsic_models {
     }
 }
 
-/// Checks every model in [`intrinsic_models`] against the real instruction
-/// on AVX2 hardware, under plain `cargo test`. The Kani proofs trust the
-/// models, so a model that disagrees with the silicon is the one assumption
-/// underneath every Layer 2 result that Kani cannot itself check.
+/// Every model in [`intrinsic_models`] against the real instruction. The Kani
+/// kernel proofs rest on the models, and this is the only check on them.
 #[cfg(test)]
 #[cfg(not(miri))]
 #[allow(clippy::used_underscore_items)] // calling the models is the point
@@ -745,8 +652,8 @@ mod avx2_stub_equivalence {
     use super::*;
     use std::mem::transmute;
 
-    /// Saturation and sign boundaries, the high bit that zeroes a shuffle
-    /// lane, index-shaped bytes, and deterministic noise.
+    /// Saturation and sign boundaries, the shuffle-zeroing high bit,
+    /// index-shaped bytes, and noise.
     fn probes() -> Vec<[u8; 32]> {
         let byte = |i: usize| u8::try_from(i).expect("index below the 32-byte vector width");
 
@@ -816,7 +723,7 @@ mod avx2_stub_equivalence {
 
     #[test]
     fn avx2_models_match_hardware() {
-        if !is_x86_feature_detected!("avx2") {
+        if !crate::simd::testutil::has_avx2() {
             eprintln!("skipping: no AVX2 on this machine");
             return;
         }
@@ -827,17 +734,9 @@ mod avx2_stub_equivalence {
 #[cfg(all(test, miri))]
 mod miri_avx2_coverage {
     use super::*;
-    use crate::simd::testutil::{check_decode, check_encode};
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE};
+    use crate::simd::testutil::{STD, STD_NO_PAD, URL, bytes, check_decode, check_encode};
 
-    /// Encode against the oracle and decode back, buffers sized as the public
-    /// API sizes them so MIRI sees the real caller's provenance.
-    fn check(config: &Config, oracle: &impl base64::Engine, len: usize) {
-        check_encode(config, oracle, encode_slice_avx2, len);
-        check_decode(config, oracle, decode_slice_avx2, len);
-    }
-
-    /// One raw length per distinct code path; the label names the path.
+    /// One raw length per distinct code path.
     const TIER_LENGTHS: &[(usize, &str)] = &[
         (0, "empty"),
         (1, "scalar only"),
@@ -846,10 +745,7 @@ mod miri_avx2_coverage {
         (32, "encode: first block, no loop"),
         (37, "encode: first block + unaligned scalar tail"),
         (53, "encode: first block + one single-tier round"),
-        (
-            99,
-            "decode: single-tier passes only, wide window not yet reached",
-        ),
+        (99, "decode: single-tier passes only"),
         (100, "decode: first wide pass just reachable"),
         (124, "encode: single-tier rounds only"),
         (292, "decode: two wide passes, then a single-tier pass"),
@@ -860,53 +756,22 @@ mod miri_avx2_coverage {
     ];
 
     #[test]
-    fn miri_avx2_standard() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        for &(len, tier) in TIER_LENGTHS {
-            println!("standard: len {len} ({tier})");
-            check(&config, &STANDARD, len);
+    fn miri_avx2_tiers() {
+        for config in [STD, URL, STD_NO_PAD] {
+            for &(len, tier) in TIER_LENGTHS {
+                println!("{config:?}: len {len} ({tier})");
+                check_encode(&config, encode_slice_avx2, len);
+                check_decode(&config, decode_slice_avx2, len);
+            }
         }
     }
 
-    #[test]
-    fn miri_avx2_url_safe() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(true),
-            padding: true,
-        };
-        for &(len, tier) in TIER_LENGTHS {
-            println!("url-safe: len {len} ({tier})");
-            check(&config, &URL_SAFE, len);
-        }
-    }
-
-    #[test]
-    fn miri_avx2_no_padding() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: false,
-        };
-        for &(len, tier) in TIER_LENGTHS {
-            println!("no-pad: len {len} ({tier})");
-            check(&config, &STANDARD_NO_PAD, len);
-        }
-    }
-
-    /// Invalid bytes must be caught in every tier, wherever they sit in a
-    /// pass. The kernel folds all validation into one accumulator checked after
-    /// the loops, so a byte in the very last lane must still fail the call.
+    /// Validation is accumulated and checked after the loops, so a bad byte in
+    /// any lane of any tier must still fail the call.
     #[test]
     fn miri_avx2_decode_rejects_invalid() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
         let mut dst = [0u8; 512];
-
-        for &(len, bad_at, where_) in &[
+        for &(len, bad_at, tier) in &[
             (40, 31, "single tier"),
             (37, 36, "scalar tail"),
             (260, 0, "wide tier, first lane"),
@@ -915,134 +780,114 @@ mod miri_avx2_coverage {
         ] {
             let mut input = vec![b'A'; len];
             input[bad_at] = b'$';
-            let res = unsafe { decode_slice_avx2(&config, &input, &mut dst) };
-            assert!(res.is_err(), "missed invalid byte in {where_}");
+            let res = unsafe { decode_slice_avx2(&STD, &input, &mut dst) };
+            assert!(res.is_err(), "missed invalid byte in {tier}");
         }
     }
 
-    /// Exercise the non-temporal specialization and its alignment gate under
-    /// Miri. The production threshold is lowered to 1 KiB under `cfg(miri)`.
+    /// The streaming tier (its floor is lowered under Miri), with `dst` both
+    /// 16-byte aligned (streams) and not (falls back to plain stores).
     #[test]
     fn miri_avx2_non_temporal_tier() {
-        use base64::Engine as _;
+        let input = bytes(NT_STORE_MIN_LEN + 27);
+        let expected = crate::simd::testutil::oracle_encode(&STD, &input);
 
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        let input = crate::simd::testutil::bytes(NT_STORE_MIN_LEN + 27);
-        let expected = STANDARD.encode(&input);
-
-        for wanted_alignment in [0usize, 1] {
+        for misalign in [0usize, 1] {
             let mut storage = vec![0u8; expected.len() + 16];
-            let base = storage.as_ptr().addr();
-            let aligned = (16 - (base & 15)) & 15;
-            let offset = aligned + wanted_alignment;
+            let offset = storage.as_ptr().align_offset(16) + misalign;
             let dst = &mut storage[offset..offset + expected.len()];
-            unsafe { encode_slice_avx2(&config, &input, dst) };
-            assert_eq!(dst, expected.as_bytes());
+            unsafe { encode_slice_avx2(&STD, &input, dst) };
+            assert_eq!(dst, expected.as_bytes(), "dst misaligned by {misalign}");
         }
     }
 }
 
-/// Exhaustive regression test for the nibble-lookup `lut_lo`/`lut_hi`/`lut_roll`
-/// tables in [`decode_constants_avx2`], guarding against transcription typos.
-/// Runs on real AVX2 hardware under plain `cargo test` (no Kani toolchain);
-/// the tables were hand-derived (see [`DecodeConstantsAvx2`]).
-#[cfg(test)]
-#[cfg(not(miri))]
-mod avx2_decode_lut_exhaustive {
+#[cfg(all(test, not(miri)))]
+mod avx2_hardware_coverage {
     use super::*;
+    use crate::simd::testutil::{
+        BUILTINS, STD, URL, bytes, check_decode, check_encode, check_rejects_invalid, has_avx2,
+        oracle_encode,
+    };
 
-    /// For every byte value, decode a 36-byte input of that byte (32 through
-    /// the AVX2 fast path, 4 valid filler bytes into the scalar tail) and check
-    /// `decode_slice_avx2` agrees with the scalar decoder on validity and value.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
-    fn check_all_byte_values(config: &Config) {
-        for candidate in 0u8..=255 {
-            let mut input = [candidate; 36];
-            input[32..].copy_from_slice(b"AAAA");
+    macro_rules! require_avx2 {
+        () => {
+            if !has_avx2() {
+                eprintln!("skipping: no AVX2 on this machine");
+                return;
+            }
+        };
+    }
 
-            let mut avx2_out = [0u8; 64];
-            let avx2_result = unsafe { decode_slice_avx2(config, &input, &mut avx2_out) };
+    /// Every length up to well past the wide-tier entry, plus large ones, for
+    /// every built-in config.
+    #[test]
+    fn avx2_length_sweep() {
+        require_avx2!();
+        for config in BUILTINS {
+            for len in (0..=400).chain([1_000, 10_000, 100_000, 1_000_003]) {
+                check_encode(&config, encode_slice_avx2, len);
+                check_decode(&config, decode_slice_avx2, len);
+            }
+        }
+    }
 
-            // Oracle: the first 32 bytes via the (separately tested) scalar path.
-            let mut scalar_out = [0u8; 64];
-            let scalar_result = crate::scalar::decode_slice(config, &input[..32], &mut scalar_out);
+    /// The hand-derived nibble LUTs: every byte value, through the vector path,
+    /// agrees with the scalar decoder on validity and value.
+    #[test]
+    fn avx2_decode_lut_matches_scalar() {
+        require_avx2!();
+        for config in [STD, URL] {
+            for byte in 0..=u8::MAX {
+                let mut input = [byte; 36];
+                input[32..].copy_from_slice(b"AAAA");
 
-            match scalar_result {
-                Ok(scalar_len) => {
-                    assert!(
-                        avx2_result.is_ok(),
-                        "byte {candidate:#04x} ({candidate}): scalar accepted it (decoded \
-                         {scalar_len} bytes) but avx2 rejected it with {avx2_result:?}"
-                    );
-                    let avx2_len = avx2_result.expect("checked above");
-                    // 32 vectorized bytes + "AAAA" tail -> scalar_len + 3.
-                    assert_eq!(
-                        avx2_len,
-                        scalar_len + 3,
-                        "byte {candidate:#04x}: length mismatch"
-                    );
-                    assert_eq!(
-                        &avx2_out[..scalar_len],
-                        &scalar_out[..scalar_len],
-                        "byte {candidate:#04x} ({candidate}): decoded value mismatch"
-                    );
-                }
-                Err(scalar_err) => {
-                    assert_eq!(
-                        avx2_result,
-                        Err(scalar_err),
-                        "byte {candidate:#04x} ({candidate}): avx2/scalar disagree on validity"
-                    );
+                let mut avx2_out = [0u8; 27];
+                let mut scalar_out = [0u8; 24];
+                let avx2 = unsafe { decode_slice_avx2(&config, &input, &mut avx2_out) };
+                let scalar = crate::scalar::decode_slice(&config, &input[..32], &mut scalar_out);
+
+                match scalar {
+                    Ok(n) => {
+                        assert_eq!(avx2, Ok(n + 3), "byte {byte:#04x}, {config:?}");
+                        assert_eq!(avx2_out[..n], scalar_out[..n], "byte {byte:#04x}");
+                    }
+                    Err(e) => assert_eq!(avx2, Err(e), "byte {byte:#04x}, {config:?}"),
                 }
             }
         }
     }
 
+    /// Every non-alphabet byte (including `>= 0x80`, which only the
+    /// high-nibble guard catches) in the wide tier, the single tier and the
+    /// scalar tail. 700 bytes encode to 936 characters.
     #[test]
-    fn avx2_lut_standard_matches_scalar() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        check_all_byte_values(&config);
+    fn avx2_decode_rejects_invalid_in_every_tier() {
+        require_avx2!();
+        for config in [STD, URL] {
+            check_rejects_invalid(
+                &config,
+                decode_slice_avx2,
+                700,
+                &[0, 1, 31, 127, 128, 500, 895, 935],
+            );
+        }
     }
-
-    #[test]
-    fn avx2_lut_url_safe_matches_scalar() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(true),
-            padding: true,
-        };
-        check_all_byte_values(&config);
-    }
-}
-
-/// Covers the real encoder non-temporal instructions on hardware. Miri uses
-/// ordinary stores to check the same path's addressing because it cannot run
-/// `_mm_stream_si128`'s inline assembly.
-#[cfg(test)]
-#[cfg(not(miri))]
-mod avx2_encode_non_temporal {
-    use super::*;
-    use base64::Engine as _;
-    use base64::engine::general_purpose::{STANDARD as REF_STANDARD, URL_SAFE as REF_URL_SAFE};
 
     #[test]
     fn avx2_non_temporal_store_matches_regular_store() {
         const ROUNDS: usize = ENC_UNROLL;
         const INPUT_LEN: usize = ENC_ROUND_IN * ROUNDS + (ENC_VEC - ENC_ROUND_IN);
         const OUTPUT_LEN: usize = ENC_ROUND_OUT * ROUNDS;
+        require_avx2!();
 
-        let input = crate::simd::testutil::bytes(INPUT_LEN);
-        let mut regular_storage = vec![0u8; OUTPUT_LEN + 15];
-        let mut stream_storage = vec![0u8; OUTPUT_LEN + 15];
-        let regular_offset = (16 - (regular_storage.as_ptr().addr() & 15)) & 15;
-        let stream_offset = (16 - (stream_storage.as_ptr().addr() & 15)) & 15;
-        let regular = &mut regular_storage[regular_offset..regular_offset + OUTPUT_LEN];
-        let stream = &mut stream_storage[stream_offset..stream_offset + OUTPUT_LEN];
+        let input = bytes(INPUT_LEN);
+        let mut regular = vec![0u8; OUTPUT_LEN + 15];
+        let mut stream = vec![0u8; OUTPUT_LEN + 15];
+        let regular_at = regular.as_ptr().align_offset(16);
+        let stream_at = stream.as_ptr().align_offset(16);
+        let regular = &mut regular[regular_at..regular_at + OUTPUT_LEN];
+        let stream = &mut stream[stream_at..stream_at + OUTPUT_LEN];
 
         unsafe {
             let k = encode_constants_avx2::<false>();
@@ -1052,174 +897,34 @@ mod avx2_encode_non_temporal {
         assert_eq!(stream, regular);
     }
 
+    /// The full kernel through its streaming gate. The gate scales with this
+    /// machine's LLC, so it is read at run time rather than assumed to be the
+    /// floor.
     #[test]
     fn avx2_encode_above_non_temporal_threshold() {
-        // One length exactly at the threshold and one comfortably past it with a
-        // remainder that leaves both a wide-tier and a single-tier round plus a
-        // scalar tail.
-        for len in [NT_STORE_MIN_LEN, NT_STORE_MIN_LEN + 4099] {
-            let input = crate::simd::testutil::bytes(len);
+        require_avx2!();
+        let gate = nt_store_min();
+        if gate > 64 << 20 {
+            eprintln!("skipping: streaming gate at {gate} bytes is too large to allocate");
+            return;
+        }
 
-            for (config, oracle) in [
-                (
-                    Config {
-                        alphabet: crate::alphabet::builtin(false),
-                        padding: true,
-                    },
-                    &REF_STANDARD,
-                ),
-                (
-                    Config {
-                        alphabet: crate::alphabet::builtin(true),
-                        padding: true,
-                    },
-                    &REF_URL_SAFE,
-                ),
-            ] {
-                let expected = oracle.encode(&input);
+        // At the gate, and past it with wide, single and scalar work left over.
+        let pool = bytes(gate + 4099);
+        for len in [gate, gate + 4099] {
+            let input = &pool[..len];
+            for config in [STD, URL] {
+                let expected = oracle_encode(&config, input);
                 for shift in [0usize, 1, 8, 16] {
                     let mut dst = vec![0u8; expected.len() + shift];
-                    unsafe { encode_slice_avx2(&config, &input, &mut dst[shift..]) };
+                    unsafe { encode_slice_avx2(&config, input, &mut dst[shift..]) };
                     assert_eq!(
-                        core::str::from_utf8(&dst[shift..]).unwrap(),
-                        expected,
-                        "len {len}, url_safe {}, dst shift {shift}",
-                        config.alphabet.is_url_safe()
+                        &dst[shift..],
+                        expected.as_bytes(),
+                        "len {len}, dst+{shift}, {config:?}"
                     );
                 }
             }
-        }
-    }
-}
-
-/// Length-boundary regression for `decode_slice_avx2`, which the encode sweep
-/// below does not reach: the decoder has its own tiering
-/// (`DEC_UNROLL` vectors wide, then single vectors, then the scalar tail) and
-/// its own validation. Both are checked at every length 0..=400, which crosses
-/// the wide-tier entry and several wide/single handoffs, plus large lengths.
-///
-/// The rejection half matters because the validation is a bitmask lookup whose
-/// low-nibble table is stored complemented and combined with `vpandn`: a byte
-/// `>= 0x80` reaches it only through `vpshufb`'s zeroing behaviour, so an
-/// invalid byte has to be rejected from every tier, not just the first.
-#[cfg(test)]
-#[cfg(not(miri))]
-mod avx2_decode_length_sweep {
-    use super::*;
-    use crate::simd::testutil::check_decode;
-    use base64::Engine as _;
-    use base64::engine::general_purpose::{STANDARD as REF_STANDARD, URL_SAFE as REF_URL_SAFE};
-
-    #[test]
-    fn avx2_decode_standard_all_lengths_0_to_400() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        for len in 0..=400 {
-            check_decode(&config, &REF_STANDARD, decode_slice_avx2, len);
-        }
-    }
-
-    #[test]
-    fn avx2_decode_url_safe_all_lengths_0_to_400() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(true),
-            padding: true,
-        };
-        for len in 0..=400 {
-            check_decode(&config, &REF_URL_SAFE, decode_slice_avx2, len);
-        }
-    }
-
-    #[test]
-    fn avx2_decode_large_lengths() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        for len in [1_000, 10_000, 100_000, 1_000_003] {
-            check_decode(&config, &REF_STANDARD, decode_slice_avx2, len);
-        }
-    }
-
-    /// Every non-alphabet byte, planted at a position in each tier, must be
-    /// rejected -- including the bytes `>= 0x80` that the low-nibble lookup
-    /// only catches via its high-nibble partner.
-    #[test]
-    fn avx2_decode_rejects_invalid_in_every_tier() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        // 700 raw bytes -> 936 characters: several wide passes, then single
-        // passes, then a scalar tail.
-        let input = crate::simd::testutil::bytes(700);
-        let encoded = REF_STANDARD.encode(&input);
-        let valid = encoded.as_bytes();
-
-        // First wide pass, a later wide pass, the single-vector tier, and the
-        // scalar tail.
-        let positions = [0, 1, 31, 127, 128, 500, 895, valid.len() - 1];
-        for &pos in &positions {
-            for candidate in 0u8..=255 {
-                if valid.contains(&candidate) || candidate == b'=' {
-                    continue;
-                }
-                let mut corrupt = valid.to_vec();
-                corrupt[pos] = candidate;
-                let mut dst = vec![0u8; input.len() + 64];
-                assert_eq!(
-                    unsafe { decode_slice_avx2(&config, &corrupt, &mut dst) },
-                    Err(Error::InvalidCharacter),
-                    "byte {candidate:#04x} at position {pos} was accepted"
-                );
-            }
-        }
-    }
-}
-
-/// Exhaustive length-boundary regression for the offset-load `encode_slice_avx2`
-/// rewrite: compares against the `base64` oracle at every length 0..=400,
-/// densely covering the `rounds = (len - 4) / 24` arithmetic and the 4-round
-/// batch boundary, plus a few large lengths.
-#[cfg(test)]
-#[cfg(not(miri))]
-mod avx2_encode_length_sweep {
-    use super::*;
-    use crate::simd::testutil::check_encode;
-    use base64::engine::general_purpose::{STANDARD as REF_STANDARD, URL_SAFE as REF_URL_SAFE};
-
-    #[test]
-    fn avx2_encode_standard_all_lengths_0_to_400() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        for len in 0..=400 {
-            check_encode(&config, &REF_STANDARD, encode_slice_avx2, len);
-        }
-    }
-
-    #[test]
-    fn avx2_encode_url_safe_all_lengths_0_to_400() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(true),
-            padding: true,
-        };
-        for len in 0..=400 {
-            check_encode(&config, &REF_URL_SAFE, encode_slice_avx2, len);
-        }
-    }
-
-    #[test]
-    fn avx2_encode_large_lengths() {
-        let config = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        for len in [1_000, 10_000, 100_000, 1_000_003] {
-            check_encode(&config, &REF_STANDARD, encode_slice_avx2, len);
         }
     }
 }

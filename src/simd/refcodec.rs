@@ -1,34 +1,18 @@
-//! A deliberately naive Base64 codec, in safe Rust, used as the oracle for the
-//! Kani kernel proofs.
+//! A deliberately naive RFC 4648 codec: the oracle for the Kani kernel proofs.
 //!
-//! It exists because `crate::scalar` is no longer a cheap oracle for a model
-//! checker: the encoder reaches its answer through a 4096-entry pair table and a
-//! 12-bytes-per-iteration unrolled loop, and the decoder through four
-//! pre-shifted 256-entry `u32` tables. Over symbolic input those become dozens
-//! of very wide symbolic selects, and the two encode harnesses ran past CI's
-//! 45-minute per-harness budget.
-//!
-//! This transcribes RFC 4648 §§3.5, 4 instead: three bytes to four characters
-//! and back, one 64-wide scan of the alphabet per character, no tables. That is
-//! both cheap enough for CBMC and a stronger oracle — it shares no code with the
-//! implementations, so it cannot be fooled by a bug the scalar and vector
-//! kernels have in common. It is only ever an oracle: nothing outside the proofs
-//! calls it, and it is not compiled outside `cfg(kani)`.
-//!
-//! Both functions model a **padded** config (`Config::padding == true`), which
-//! is what every kernel harness uses.
+//! The scalar kernel's wide tables blow up into huge symbolic selects under
+//! CBMC; this scans the alphabet per character instead, and shares no code
+//! with any kernel. Models a padded config only.
 
 use crate::Error;
 use crate::alphabet::Alphabet;
 
-/// Position of `b` in the alphabet, or `None` if it is not a Base64 character.
-/// `Alphabet::new` rejects duplicate characters, so the match is unique.
+/// Position of `b` in the alphabet.
 fn sextet(chars: &[u8; 64], b: u8) -> Option<u32> {
     (0..64u32).find(|&i| chars[i as usize] == b)
 }
 
-/// RFC 4648 §4: every three input bytes become four characters, and a partial
-/// final group is padded out with `=`. Writes `4 * ceil(input.len() / 3)` bytes.
+/// RFC 4648 §4 encode, writing `4 * ceil(input.len() / 3)` bytes.
 pub(crate) fn encode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) {
     let chars = alphabet.as_bytes();
     let mut out = 0;
@@ -39,8 +23,6 @@ pub(crate) fn encode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) {
             acc |= u32::from(b) << (16 - 8 * i);
         }
 
-        // A whole group emits 4 characters; a partial one emits a character per
-        // 6 bits it actually covers, then pads out to 4.
         let emitted = group.len() + 1;
         for i in 0..emitted {
             dst[out + i] = chars[(acc >> (18 - 6 * i)) as usize & 63];
@@ -52,13 +34,9 @@ pub(crate) fn encode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// The inverse, for a padded config: length must be a multiple of 4, `=` may
-/// only occupy the last one or two positions of the final group, and the bits a
-/// dropped character would have carried must be zero (RFC 4648 §3.5).
+/// RFC 4648 decode with canonical padding (§3.5).
 ///
-/// Only the accept/reject split and the decoded bytes are meaningful. Which
-/// [`Error`] a rejection carries is not: the kernels decide length and character
-/// validity in a different order, so the harnesses compare `is_err()`.
+/// Only accept/reject and the bytes are meaningful; the error variant is not.
 pub(crate) fn decode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
     let chars = alphabet.as_bytes();
 
@@ -73,8 +51,6 @@ pub(crate) fn decode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) -> Resul
     let mut out = 0;
 
     for (g, group) in input.chunks(4).enumerate() {
-        // `=` is not in any alphabet, so a `=` anywhere else falls out below as
-        // an invalid character. Only the final group's tail is padding.
         let pad = match (group[2], group[3]) {
             (b'=', b'=') => 2,
             (_, b'=') => 1,
@@ -92,14 +68,11 @@ pub(crate) fn decode(alphabet: &Alphabet, input: &[u8], dst: &mut [u8]) -> Resul
             }
         }
 
-        // The group carries 24 bits and emits `3 - pad` bytes off the top; every
-        // bit below them belongs to a character that isn't there and must be 0.
+        // Bits below the emitted bytes must be zero.
         if acc & ((1 << (8 * pad)) - 1) != 0 {
             return Err(Error::InvalidCharacter);
         }
 
-        // `acc` holds the group's 24 bits in its low three bytes, so the output
-        // is just those bytes in order.
         let bytes = acc.to_be_bytes();
         dst[out..out + 3 - pad].copy_from_slice(&bytes[1..4 - pad]);
         out += 3 - pad;
@@ -115,10 +88,7 @@ mod tests {
     use crate::alphabet::builtin;
     use rand::RngExt;
 
-    /// The oracle and the scalar kernel agree, on both directions and on which
-    /// inputs are rejected. Kani checks the vector kernels against this file, so
-    /// a bug here would silently weaken every kernel proof — and nothing else
-    /// exercises it, since `cfg(kani)` code is invisible to a normal build.
+    /// The oracle agrees with the scalar kernel, including on rejections.
     #[test]
     fn agrees_with_scalar_kernel() {
         let mut rng = rand::rng();
@@ -139,9 +109,7 @@ mod tests {
                 encode(alphabet, &input, &mut got);
                 assert_eq!(got, want, "encode disagrees at len {len}");
 
-                // Decode both the encoder's own output and near-miss inputs:
-                // random bytes over the alphabet, with the odd `=` and a stray
-                // byte mixed in, so rejection is compared as well as value.
+                // Progressively corrupt the valid encoding.
                 let mut chars = got.clone();
                 for _ in 0..8 {
                     if !chars.is_empty() {

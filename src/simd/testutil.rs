@@ -1,21 +1,38 @@
-//! Shared helpers for the per-ISA SIMD coverage tests. Each backend's test
-//! module passes in its own `encode`/`decode` function pointer; the input
-//! generation and oracle comparison are identical across backends and live
-//! here so the AVX2, AVX-512 and NEON suites stay the same logic, differing
-//! only in the function under test and the tier lengths they probe.
+//! Shared helpers for the per-kernel test suites. Each suite passes in its own
+//! kernel; the inputs, oracle and checks are common.
 //!
-//! Which helpers are live depends on the target arch and whether Miri is
-//! running, so unused ones are expected under some build configs.
+//! Which helpers are live depends on the target and on Miri.
 #![allow(dead_code)]
 #![allow(clippy::trivially_copy_pass_by_ref)]
 
-use crate::{Config, Error};
-use base64::Engine;
+use crate::{Alphabet, Config, Error};
+use base64::Engine as _;
 
-type EncodeFn = unsafe fn(&Config, &[u8], &mut [u8]);
-type DecodeFn = unsafe fn(&Config, &[u8], &mut [u8]) -> Result<usize, Error>;
+pub(crate) type EncodeFn = unsafe fn(&Config, &[u8], &mut [u8]);
+pub(crate) type DecodeFn = unsafe fn(&Config, &[u8], &mut [u8]) -> Result<usize, Error>;
 
-/// Seeded xorshift, not `rand`, so a failure reproduces exactly.
+const fn config(alphabet: &'static Alphabet, padding: bool) -> Config {
+    Config { alphabet, padding }
+}
+
+pub(crate) const STD: Config = config(crate::alphabet::builtin(false), true);
+pub(crate) const URL: Config = config(crate::alphabet::builtin(true), true);
+pub(crate) const STD_NO_PAD: Config = config(crate::alphabet::builtin(false), false);
+pub(crate) const URL_NO_PAD: Config = config(crate::alphabet::builtin(true), false);
+pub(crate) const BUILTINS: [Config; 4] = [STD, URL, STD_NO_PAD, URL_NO_PAD];
+
+/// bcrypt/crypt(3): shares no character position with RFC 4648 and lacks `A`,
+/// so a kernel that silently used a built-in table or filler fails on it.
+static BCRYPT_ALPHABET: Alphabet =
+    match Alphabet::new(b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") {
+        Some(a) => a,
+        None => unreachable!(),
+    };
+pub(crate) const BCRYPT: Config = config(&BCRYPT_ALPHABET, true);
+pub(crate) const BCRYPT_NO_PAD: Config = config(&BCRYPT_ALPHABET, false);
+
+/// Seeded xorshift, not `rand`: a failing length reproduces exactly, and Miri
+/// stays deterministic.
 pub(crate) fn bytes(len: usize) -> Vec<u8> {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     (0..len)
@@ -23,59 +40,93 @@ pub(crate) fn bytes(len: usize) -> Vec<u8> {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            u8::try_from(state >> 56).expect("shifted down to 8 bits")
+            state.to_be_bytes()[0]
         })
         .collect()
 }
 
-/// Encode `len` bytes and assert the SIMD output matches the oracle. The
-/// buffer is the exact encoded length, matching the real caller, so Miri
-/// catches any store overrun.
-pub(crate) fn check_encode(config: &Config, oracle: &impl Engine, encode: EncodeFn, len: usize) {
+/// The `base64` crate's encoding of `input` under `config`'s alphabet and padding.
+pub(crate) fn oracle_encode(config: &Config, input: &[u8]) -> String {
+    let chars = core::str::from_utf8(config.alphabet.as_bytes()).expect("alphabets are ASCII");
+    let alphabet = base64::alphabet::Alphabet::new(chars).expect("valid alphabet");
+    let engine_config =
+        base64::engine::GeneralPurposeConfig::new().with_encode_padding(config.padding);
+    base64::engine::GeneralPurpose::new(&alphabet, engine_config).encode(input)
+}
+
+/// Encodes `len` bytes into an exactly sized buffer and compares with the oracle.
+pub(crate) fn check_encode(config: &Config, encode: EncodeFn, len: usize) {
     let input = bytes(len);
-    let expected = oracle.encode(&input);
+    let expected = oracle_encode(config, &input);
     let mut dst = vec![0u8; expected.len()];
     unsafe { encode(config, &input, &mut dst) };
-    assert_eq!(
-        core::str::from_utf8(&dst).unwrap(),
-        expected,
-        "encode mismatch at len {len}"
-    );
+    assert_eq!(dst, expected.as_bytes(), "encode, len {len}, {config:?}");
 }
 
-/// Round-trip `len` bytes: oracle-encode, then SIMD-decode back. The buffer is
-/// exactly the capacity required by the public API, so Miri catches a kernel
-/// store that violates its documented contract.
-pub(crate) fn check_decode(config: &Config, oracle: &impl Engine, decode: DecodeFn, len: usize) {
+/// Decodes the oracle's encoding of `len` bytes into a `decoded_len_estimate`
+/// buffer, the capacity the public API guarantees.
+pub(crate) fn check_decode(config: &Config, decode: DecodeFn, len: usize) {
     let input = bytes(len);
-    let encoded = oracle.encode(&input);
-    let capacity = encoded.len().saturating_add(3) / 4 * 3;
-    let mut dst = vec![0u8; capacity];
-    let n = unsafe {
-        decode(config, encoded.as_bytes(), &mut dst).expect("valid input failed to decode")
-    };
-    assert_eq!(&dst[..n], &input[..], "decode mismatch at len {len}");
+    let encoded = oracle_encode(config, &input);
+    let mut dst = vec![0u8; encoded.len().div_ceil(4) * 3];
+    let result = unsafe { decode(config, encoded.as_bytes(), &mut dst) };
+    assert!(
+        result.is_ok(),
+        "{result:?} on valid input, len {len}, {config:?}"
+    );
+    let n = result.unwrap();
+    assert_eq!(&dst[..n], &input[..], "decode, len {len}, {config:?}");
 }
 
-/// Like [`check_decode`] but stricter: the buffer is sized to the exact decoded
-/// length rather than the public API's conservative estimate. Used by the
-/// AVX-512-VBMI paths, whose stores have no deliberate overlap past that length.
-pub(crate) fn check_decode_exact(
+/// As [`check_decode`], into a buffer of exactly the decoded length. For
+/// kernels whose stores never overhang the output.
+pub(crate) fn check_decode_exact(config: &Config, decode: DecodeFn, len: usize) {
+    let input = bytes(len);
+    let encoded = oracle_encode(config, &input);
+    let mut dst = vec![0u8; len];
+    let result = unsafe { decode(config, encoded.as_bytes(), &mut dst) };
+    assert!(
+        result.is_ok(),
+        "{result:?} on valid input, len {len}, {config:?}"
+    );
+    let n = result.unwrap();
+    assert_eq!(n, len, "exact decode length, {config:?}");
+    assert_eq!(dst, input, "exact decode, len {len}, {config:?}");
+}
+
+/// Plants every non-alphabet byte at each of `positions` in the encoding of
+/// `len` bytes; every one must be rejected.
+pub(crate) fn check_rejects_invalid(
     config: &Config,
-    oracle: &impl Engine,
     decode: DecodeFn,
     len: usize,
+    positions: &[usize],
 ) {
-    let input = bytes(len);
-    let encoded = oracle.encode(&input);
-    let mut dst = vec![0u8; len];
-    let n = unsafe {
-        decode(config, encoded.as_bytes(), &mut dst).expect("valid input failed to decode")
-    };
-    assert_eq!(n, len, "exact-buffer decode len {len}");
-    assert_eq!(
-        &dst[..n],
-        &input[..],
-        "exact-buffer decode mismatch at len {len}"
-    );
+    let valid = oracle_encode(config, &bytes(len)).into_bytes();
+    let alphabet = config.alphabet.as_bytes();
+    let mut dst = vec![0u8; valid.len().div_ceil(4) * 3];
+
+    for &pos in positions {
+        for bad in (0..=u8::MAX).filter(|b| *b != b'=' && !alphabet.contains(b)) {
+            let mut input = valid.clone();
+            input[pos] = bad;
+            assert_eq!(
+                unsafe { decode(config, &input, &mut dst) },
+                Err(Error::InvalidCharacter),
+                "byte {bad:#04x} at {pos} accepted, {config:?}"
+            );
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn has_avx2() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) fn has_avx512_vbmi() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vbmi")
 }

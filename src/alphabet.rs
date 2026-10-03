@@ -1,41 +1,23 @@
-//! Base64 alphabets: the two RFC 4648 built-ins and user-supplied custom ones.
-//!
-//! An [`Alphabet`] owns every lookup table the kernels drive from it, so
-//! picking an alphabet is a pointer load rather than a branch:
-//!
-//! * `chars` — 6-bit index -> character. Also the AVX-512-VBMI `vpermb` encode
-//!   control, loaded straight out of this field.
-//! * `decode` — character -> 6-bit index, `0xFF` for invalid. Its first 128
-//!   entries are the VBMI `vpermi2b` decode control, for the same reason.
-//! * `pairs` / `shifted` — the widened scalar tables described in
-//!   [`crate::scalar`].
-//!
-//! That is ~12 KiB per alphabet, so [`Alphabet::new`] is meant to build a
-//! `static` once, not a value per call.
+//! Base64 alphabets and the lookup tables every kernel reads from them.
 
 use core::fmt;
 
-/// The Standard RFC 4648 alphabet.
 const STANDARD_CHARS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// The URL-safe RFC 4648 alphabet: `+` and `/` swapped for `-` and `_`.
 const URL_SAFE_CHARS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Which kernels an alphabet may run on.
+/// AVX2 and NEON map characters arithmetically from the RFC 4648 layout, so
+/// they can only serve the two built-in kinds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Standard,
     UrlSafe,
-    /// Anything else. The AVX2 and NEON kernels derive characters arithmetically
-    /// from the RFC 4648 layout, so they cannot serve these; the scalar and
-    /// AVX-512-VBMI kernels are pure table lookups and can.
     Custom,
 }
 
-/// Maps a 12-bit value to the two characters it encodes, packed little-endian
-/// so the first character lands in the low byte.
+/// 12 input bits -> the two characters they encode, first one in the low byte.
 const fn encode_pair_table(chars: &[u8; 64]) -> [u16; 4096] {
     let mut table = [0u16; 4096];
     let mut i = 0;
@@ -46,9 +28,8 @@ const fn encode_pair_table(chars: &[u8; 64]) -> [u16; 4096] {
     table
 }
 
-/// Reverse lookup with the 6-bit index pre-shifted into its position within a
-/// 24-bit group. Invalid characters map to `u32::MAX`, so OR-ing a whole group
-/// together pushes the result above `0x00FF_FFFF` if any character was bad.
+/// Character -> index pre-shifted into its slot of a 24-bit group. Invalid
+/// characters map to `u32::MAX`, so OR-ing a group exceeds 24 bits on error.
 const fn decode_shift_table(chars: &[u8; 64], shift: u32) -> [u32; 256] {
     let mut table = [u32::MAX; 256];
     let mut i: u32 = 0;
@@ -72,8 +53,7 @@ const fn same_chars(a: &[u8; 64], b: &[u8; 64]) -> bool {
 
 /// A Base64 alphabet and the lookup tables derived from it.
 ///
-/// Two are built in — the RFC 4648 standard and URL-safe sets, behind the
-/// [`STANDARD`](crate::STANDARD) and [`URL_SAFE`](crate::URL_SAFE) engines. Any
+/// The RFC 4648 standard and URL-safe alphabets back the built-in engines; any
 /// other 64-character set goes through [`Alphabet::new`] and
 /// [`Engine::custom`](crate::Engine::custom).
 ///
@@ -82,7 +62,7 @@ const fn same_chars(a: &[u8; 64], b: &[u8; 64]) -> bool {
 /// ```
 /// use base64_turbo::{Alphabet, Engine};
 ///
-/// // The bcrypt/crypt(3) alphabet: `.` and `/` first, digits after the letters.
+/// // bcrypt / crypt(3)
 /// static BCRYPT: Alphabet = match Alphabet::new(
 ///     b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
 /// ) {
@@ -98,20 +78,18 @@ const fn same_chars(a: &[u8; 64], b: &[u8; 64]) -> bool {
 /// ```
 pub struct Alphabet {
     kind: Kind,
-    /// 6-bit index -> character.
+    /// Index -> character. Also the VBMI encoder's `vpermb` table.
     chars: [u8; 64],
-    /// Character -> 6-bit index, `0xFF` for invalid.
+    /// Character -> index, `0xFF` if invalid. The low 128 entries are the VBMI
+    /// decoder's `vpermi2b` table.
     decode: [u8; 256],
-    /// 12 bits of input -> the two characters they encode.
     pairs: [u16; 4096],
-    /// Character -> index, pre-shifted into each of the four group positions.
     shifted: [[u32; 256]; 4],
 }
 
 impl Alphabet {
-    /// Builds an alphabet and its tables. No validation: callers must have
-    /// established the [`Alphabet::new`] invariants.
-    #[allow(clippy::cast_possible_truncation)] // `i` is always < 64, fits in u8
+    /// Builds the tables without validating; callers uphold [`Alphabet::new`]'s rules.
+    #[allow(clippy::cast_possible_truncation)] // `i < 64`
     const fn build(chars: &[u8; 64]) -> Self {
         let mut decode = [0xFFu8; 256];
         let mut i = 0;
@@ -144,16 +122,13 @@ impl Alphabet {
 
     /// Builds a custom alphabet from 64 characters, index 0 first.
     ///
-    /// Returns `None` unless every character is
+    /// Returns `None` unless every character is:
     ///
-    /// * printable ASCII (`!`, `0x21`, through `~`, `0x7E`) — control bytes,
-    ///   whitespace and non-ASCII are rejected, and the ASCII bound is what lets
-    ///   the AVX-512-VBMI kernel validate a whole vector with one lookup;
-    /// * not `=`, which is reserved for padding regardless of alphabet; and
+    /// * printable ASCII (`0x21`..=`0x7E`) — the VBMI decoder relies on it;
+    /// * not `=`, which is reserved for padding;
     /// * distinct from the other 63.
     ///
-    /// The tables are ~12 KiB, so build this once into a `static` rather than
-    /// per call. It is a `const fn`, so that costs nothing at run time:
+    /// The tables take ~12 KiB, so build this once into a `static`:
     ///
     /// ```
     /// use base64_turbo::Alphabet;
@@ -167,8 +142,8 @@ impl Alphabet {
     /// # let _ = &ORDERED;
     /// ```
     ///
-    /// Passing the standard or URL-safe characters here yields an alphabet
-    /// indistinguishable from the built-in one, SIMD coverage included.
+    /// The standard or URL-safe characters yield an alphabet identical to the
+    /// built-in one, SIMD coverage included.
     #[must_use]
     pub const fn new(chars: &[u8; 64]) -> Option<Self> {
         let mut seen = [false; 256];
@@ -191,21 +166,16 @@ impl Alphabet {
         &self.chars
     }
 
-    /// Character -> 6-bit index, `0xFF` for invalid. The VBMI decoder loads the
-    /// first 128 entries as its `vpermi2b` control, which is why the `new`
-    /// invariants cap characters at `0x7E`.
     #[inline]
     pub(crate) const fn decode_table(&self) -> &[u8; 256] {
         &self.decode
     }
 
-    /// The widened scalar encode table.
     #[inline]
     pub(crate) const fn pairs(&self) -> &[u16; 4096] {
         &self.pairs
     }
 
-    /// The four position-shifted scalar decode tables.
     #[inline]
     pub(crate) const fn shifted(&self) -> &[[u32; 256]; 4] {
         &self.shifted
@@ -218,7 +188,6 @@ impl Alphabet {
         !matches!(self.kind, Kind::Custom)
     }
 
-    /// Selects the `+/` or `-_` constants baked into those kernels.
     #[cfg(arithmetic_simd)]
     #[inline]
     pub(crate) const fn is_url_safe(&self) -> bool {
@@ -226,25 +195,24 @@ impl Alphabet {
     }
 }
 
-/// Prints the alphabet itself, not the 12 KiB of tables behind it.
+/// Prints the characters, not the tables.
 impl fmt::Debug for Alphabet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Alphabet")
             .field("kind", &self.kind)
-            .field("chars", &core::str::from_utf8(&self.chars))
+            .field(
+                "chars",
+                &core::str::from_utf8(&self.chars).unwrap_or_default(),
+            )
             .finish_non_exhaustive()
     }
 }
 
-/// Tables for the standard RFC 4648 alphabet.
 pub(crate) static STANDARD_TABLE: Alphabet = Alphabet::build(STANDARD_CHARS);
 
-/// Tables for the URL-safe RFC 4648 alphabet.
 pub(crate) static URL_SAFE_TABLE: Alphabet = Alphabet::build(URL_SAFE_CHARS);
 
-/// Picks a built-in by the flag the older `Config` carried. Used by the
-/// verification harnesses, which enumerate both built-ins by boolean — the same
-/// gate `simd::refcodec` and its callers carry.
+/// For the verification harnesses, which enumerate the built-ins by flag.
 #[cfg(all(unsafe_simd, any(kani, test)))]
 pub(crate) const fn builtin(url_safe: bool) -> &'static Alphabet {
     if url_safe {

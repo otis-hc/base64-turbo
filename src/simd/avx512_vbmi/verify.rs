@@ -1,6 +1,5 @@
-//! AVX-512-VBMI verification: Kani proofs, Intel-pseudocode intrinsic models,
-//! and the Miri + hardware coverage suites. Split out of the production module
-//! purely to keep it lean.
+//! AVX-512 VBMI verification: Kani proofs, the Intel-pseudocode intrinsic
+//! models, and the Miri and hardware test suites.
 
 use super::*;
 
@@ -14,20 +13,12 @@ mod kani_verification_avx512_vbmi {
     #[allow(unused_imports)]
     use super::intrinsic_models as m;
 
-    // Layer 1 — index proofs: reason over a symbolic `len` and an arbitrary
-    // iteration (no vectors), giving an induction (step/exit) that covers all N
-    // cheaply. Every stride is imported from the kernel module rather than
-    // restated, so a stride that changes there changes these proofs too. See
-    // the README's "Safety & Verification".
+    // Layer 1, index proofs: a symbolic `len` and an arbitrary iteration, as an
+    // induction over every length. Strides are imported from the kernel.
     //
-    // The VBMI kernels make this cleaner than the AVX2 ones: there is no
-    // permuted first round to repay, and every tier consumes a whole number of
-    // Base64 groups. So instead of tracking bytes, both models track *groups*
-    // consumed — which sidesteps the division-by-3 and division-by-4 that would
-    // otherwise sit in every proof, and makes the loop invariant definitional:
-    // after `g` groups the encoder has written `4 * g` characters and the
-    // decoder `3 * g` bytes, and each step proof shows the tier's stride lands
-    // exactly on the next multiple.
+    // Every VBMI tier consumes whole groups, so the state is tracked in groups:
+    // after `g` of them the encoder has written `4 * g` characters and the
+    // decoder `3 * g` bytes, with no division in any proof.
 
     use super::super::{
         DEC_GROUP, DEC_LEAD, DEC_MASKED_MIN, DEC_PEEL_MAX, DEC_QUAD_IN, DEC_QUAD_MIN, DEC_QUAD_OUT,
@@ -36,13 +27,10 @@ mod kani_verification_avx512_vbmi {
         NONTEMPORAL_FLOOR,
     };
 
-    /// Largest possible Rust slice length. This also keeps every modeled
-    /// offset within `isize`, matching the requirement on real allocations.
+    /// Largest slice length; keeps every modeled offset within `isize`.
     const MAX_LEN: usize = isize::MAX as usize;
 
-    /// A full-width store writes exactly as many bytes as a full-width load
-    /// reads; the decoder's quad tier is the only place the distinction shows,
-    /// where three of its four stores are unmasked and so overhang their 48.
+    /// Width of an unmasked store; the decoder's quad tier overhangs with it.
     const DEC_STORE_WIDE: usize = DEC_VEC_IN;
 
     /// Groups consumed per iteration of each tier.
@@ -51,9 +39,7 @@ mod kani_verification_avx512_vbmi {
     const DEC_QUAD_GROUPS: usize = DEC_QUAD_IN / DEC_GROUP;
     const DEC_SINGLE_GROUPS: usize = DEC_VEC_IN / DEC_GROUP;
 
-    // The group model above is only faithful if every tier really does consume
-    // whole groups at the documented ratio. Fail the build if a stride is
-    // edited into something that doesn't.
+    // The group model holds only if every tier consumes whole groups.
     const _: () = assert!(
         ENC_QUAD_IN % ENC_GROUP == 0 && ENC_VEC_IN % ENC_GROUP == 0,
         "every encode tier must consume whole 3-byte groups"
@@ -83,8 +69,7 @@ mod kani_verification_avx512_vbmi {
         TURBO_STANDARD.decoded_len_estimate(len)
     }
 
-    /// An arbitrary reachable encoder state: `g` whole groups consumed, with
-    /// `rem` input bytes still to go. Returns `(done, dst_off, rem)`.
+    /// An arbitrary encoder state after whole groups: `(done, dst_off, rem)`.
     fn any_enc_state(len: usize) -> (usize, usize, usize) {
         let g: usize = kani::any();
         kani::assume(g <= MAX_LEN / ENC_GROUP);
@@ -115,8 +100,7 @@ mod kani_verification_avx512_vbmi {
         kani::assume(rem >= ENC_QUAD_MIN); // guard `while rem >= 256`
         let cap = enc_cap(len, padding);
 
-        // Widest accesses: the fourth load starts 3 vectors in and reads a full
-        // 64, and the fourth store writes a full 64 at 3 vectors out.
+        // Widest accesses: the fourth load and store.
         assert!(
             done + 3 * ENC_VEC_IN + ENC_VEC <= len,
             "quad load leaves input"
@@ -158,9 +142,8 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(rem - ENC_VEC_IN, len - (done + ENC_VEC_IN));
     }
 
-    /// Inductive step for the encoder's masked tier. The masked load and store
-    /// touch only their masked lanes, so the obligation is `take` bytes in and
-    /// `out` bytes out — not a full vector of either.
+    /// Inductive step for the encoder's masked tier. Masked accesses touch only
+    /// `take` bytes in and `out` bytes out.
     #[kani::proof]
     fn check_vbmi_enc_masked_step() {
         let len: usize = kani::any();
@@ -175,8 +158,7 @@ mod kani_verification_avx512_vbmi {
         let take = (rem - rem % ENC_GROUP).min(ENC_VEC_IN);
         let out = take / ENC_GROUP * 4;
 
-        // `u64::MAX >> (64 - take)` is only defined, and only non-empty, in this
-        // range; likewise the store's `64 - out`.
+        // `u64::MAX >> (64 - n)` is defined and non-empty only for these ranges.
         assert!(
             (ENC_GROUP..=ENC_VEC_IN).contains(&take),
             "load mask shift out of range"
@@ -194,9 +176,7 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(dst_off + out, 4 * ((done + take) / ENC_GROUP));
     }
 
-    /// The masked tier's loop terminates, in at most the two iterations its
-    /// comment claims: `take` is always a whole group (so progress is real),
-    /// and two rounds of it always land below the guard.
+    /// The masked tier makes progress and runs at most twice.
     #[kani::proof]
     fn check_vbmi_enc_masked_terminates() {
         let rem: usize = kani::any();
@@ -213,8 +193,8 @@ mod kani_verification_avx512_vbmi {
         }
     }
 
-    /// Exit case: the scalar encoder sees at most a final partial group, and
-    /// the vector prefix plus that group is exactly the encoded length.
+    /// Exit case: only a final partial group is left, and prefix plus tail is
+    /// exactly the encoded length.
     #[kani::proof]
     fn check_vbmi_enc_tail_handoff() {
         let len: usize = kani::any();
@@ -224,9 +204,6 @@ mod kani_verification_avx512_vbmi {
         let (done, dst_off, rem) = any_enc_state(len);
         kani::assume(rem < ENC_GROUP); // every loop has exited
 
-        // Prefix + scalar tail is exactly the encoded length (no over/short
-        // write), which is also what makes padding purely the scalar kernel's
-        // business: the vector tiers never emit a group that could carry '='.
         assert_eq!(
             dst_off + enc_cap(rem, padding),
             enc_cap(len, padding),
@@ -235,18 +212,10 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(done + rem, len);
     }
 
-    /// The encoder's streaming alignment peel.
-    ///
-    /// This is the obligation [`check_vbmi_enc_masked_step`] does *not*
-    /// discharge: that proof assumes `rem < ENC_SINGLE_MIN`, and the peel runs
-    /// the same masked step with `rem` at least [`NONTEMPORAL_FLOOR`]. Nothing
-    /// about the step's mask shifts or bounds may depend on that assumption.
-    ///
-    /// `dst` is `dst_start + dst_off` for a `dst_start` this proof cannot see,
-    /// so the address is arbitrary — constrained only by the guard the kernel
-    /// actually tests, `dst.addr() % 4 == 0`. That guard is not decoration: a
-    /// group always emits 4 characters, so `dst % 4` is invariant, and an output
-    /// starting at an odd address can never reach a 64-byte boundary at all.
+    /// The encoder's streaming alignment peel: the masked step again, but under
+    /// `rem >= NONTEMPORAL_FLOOR` rather than [`check_vbmi_enc_masked_step`]'s
+    /// `rem < ENC_SINGLE_MIN`. The address is arbitrary but for the kernel's
+    /// `dst % 4 == 0` gate.
     #[kani::proof]
     fn check_vbmi_enc_stream_peel() {
         let len: usize = kani::any();
@@ -259,15 +228,12 @@ mod kani_verification_avx512_vbmi {
 
         let addr: usize = kani::any();
         kani::assume(addr % 4 == 0); // gate `dst.addr().is_multiple_of(4)`
-        // `dst` points into an allocation with room for what this tier writes,
-        // and no allocation wraps the address space, so the peel's own address
-        // arithmetic cannot overflow. `head < ENC_VEC`.
+        // No allocation wraps the address space.
         kani::assume(addr <= usize::MAX - ENC_VEC);
 
         let head = (ENC_VEC - (addr & (ENC_VEC - 1))) & (ENC_VEC - 1);
         let take = head / 4 * ENC_GROUP;
 
-        // The peel lands exactly on the boundary `vmovntdq` needs, in one step.
         assert_eq!(
             (addr + head) % ENC_VEC,
             0,
@@ -281,8 +247,6 @@ mod kani_verification_avx512_vbmi {
         );
 
         if head > 0 {
-            // The same two mask-shift ranges the masked-tier proof establishes,
-            // re-established under this tier's much weaker premise on `rem`.
             assert!(
                 (ENC_GROUP..=ENC_VEC_IN).contains(&take),
                 "load mask shift out of range"
@@ -297,17 +261,14 @@ mod kani_verification_avx512_vbmi {
             assert_eq!(dst_off + head, 4 * ((done + take) / ENC_GROUP));
         }
 
-        // ...and the loop the peel exists for is still entered. A peel that
-        // consumed enough to drop `rem` under the quad guard would silently turn
-        // the whole tier off — a performance bug no assertion would catch.
+        // The loop the peel exists for must still be entered.
         assert!(
             rem - take >= ENC_QUAD_MIN,
             "peel starved the streaming loop"
         );
     }
 
-    /// Inductive step for the encoder's streaming tier: as the quad tier, plus
-    /// the alignment its stores depend on being handed to the next iteration.
+    /// Inductive step for the encoder's streaming tier, carrying alignment.
     #[kani::proof]
     fn check_vbmi_enc_stream_step() {
         let len: usize = kani::any();
@@ -320,8 +281,6 @@ mod kani_verification_avx512_vbmi {
 
         let addr: usize = kani::any();
         kani::assume(addr % ENC_VEC == 0); // the loop's own re-tested guard
-        // One iteration's stores fit in the allocation behind `dst`, which
-        // cannot wrap the address space.
         kani::assume(addr <= usize::MAX - ENC_QUAD_OUT);
 
         assert!(
@@ -329,8 +288,6 @@ mod kani_verification_avx512_vbmi {
             "stream load leaves input"
         );
         assert!(dst_off + ENC_QUAD_OUT <= cap, "stream store leaves output");
-        // `vmovntdq` faults on any of the four unless the step is a whole
-        // number of vectors, which is what carries the alignment forward.
         assert_eq!(ENC_QUAD_OUT % ENC_VEC, 0);
         assert_eq!(
             (addr + ENC_QUAD_OUT) % ENC_VEC,
@@ -356,9 +313,7 @@ mod kani_verification_avx512_vbmi {
             "quad load leaves input"
         );
 
-        // The first three stores are unmasked, so each overhangs its 48 bytes
-        // by 16; the third reaches furthest of them. Only the fourth is masked,
-        // and it closes the iteration exactly at 192.
+        // The third unmasked store reaches furthest; the masked fourth ends at 192.
         assert!(
             dst_off + 2 * DEC_VEC_OUT + DEC_STORE_WIDE <= cap,
             "quad unmasked store overhang leaves output"
@@ -397,8 +352,7 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(rem - DEC_VEC_IN, len - (done + DEC_VEC_IN));
     }
 
-    /// The decoder's masked tier: mask shifts in range, accesses in bounds, and
-    /// the invariant preserved.
+    /// Inductive step for the decoder's masked tier.
     #[kani::proof]
     fn check_vbmi_dec_masked_step() {
         let len: usize = kani::any();
@@ -428,12 +382,8 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(dst_off + out, 3 * ((done + take) / DEC_GROUP));
     }
 
-    /// Exit case, and the property the whole decoder design rests on: **every
-    /// tier that runs leaves at least a full group unconsumed**. The vector
-    /// tiers have no padding logic at all, so if one of them could swallow the
-    /// final group it would reject every legally padded input; the scalar tail
-    /// has to be the one that sees it. Each tier's guard is written as "what it
-    /// consumes, plus [`DEC_LEAD`]", and this is where that pays off.
+    /// Every decode tier leaves at least [`DEC_LEAD`] characters, so the final
+    /// group, the only one that may be padded, never reaches a vector tier.
     #[kani::proof]
     fn check_vbmi_dec_tail_slack() {
         let rem: usize = kani::any();
@@ -456,33 +406,20 @@ mod kani_verification_avx512_vbmi {
             let left = rem - take;
             assert!(take >= DEC_GROUP, "masked tier makes no progress");
             assert!(left >= DEC_LEAD, "masked tier ate the last group");
-            // ...and it cannot run twice, which is why the kernel writes it as
-            // an `if` rather than a `while`.
+            // Hence an `if` in the kernel, not a `while`.
             assert!(left < DEC_MASKED_MIN, "masked tier would run again");
         }
     }
 
-    /// The decoder's streaming alignment peel, which unlike the encoder's is a
-    /// loop: `head` is rounded up to a vector and then grown by a vector until
-    /// it is also a whole number of 3-byte groups, and the characters that
-    /// implies are fed through the masked step 64 at a time.
+    /// The decoder's streaming alignment peel. Proves that
     ///
-    /// Three separate things need proving here, and only the first is a memory
-    /// obligation:
+    /// 1. every chunk is a legal masked step under `rem >= NONTEMPORAL_FLOOR`;
+    /// 2. both loops terminate;
+    /// 3. the chunk loop's `rem >= DEC_QUAD_MIN` never stops it early, which
+    ///    would leave `dst` unaligned and skip the streaming loop.
     ///
-    /// 1. every chunk is a legal masked step, under `rem >= NONTEMPORAL_FLOOR`
-    ///    rather than the `rem < DEC_SINGLE_MIN` its own proof assumes;
-    /// 2. both loops terminate — the `head` adjustment because 3 is coprime with
-    ///    64, the chunk loop because every pass consumes at least a group;
-    /// 3. the chunk loop's `rem >= DEC_QUAD_MIN` condition never fires early.
-    ///    That one is load-bearing: if it did, the peel would stop with `dst`
-    ///    unaligned, and the streaming loop would be skipped. The kernel's
-    ///    `NONTEMPORAL_FLOOR` guard is sized off [`DEC_PEEL_MAX`] precisely so
-    ///    that it cannot, and this re-derives that symbolically.
-    ///
-    /// The unwind bound is four `head` additions and five chunks, one more than
-    /// each can take, so a regression that made either loop longer fails the
-    /// unwinding assertion instead of quietly verifying a truncated loop.
+    /// The unwind bound is one more than either loop can take, so a longer
+    /// loop fails the unwinding assertion instead of verifying a truncation.
     #[kani::proof]
     #[kani::unwind(6)]
     fn check_vbmi_dec_stream_peel() {
@@ -493,10 +430,7 @@ mod kani_verification_avx512_vbmi {
         kani::assume(rem >= NONTEMPORAL_FLOOR); // gate `if rem >= NONTEMPORAL_FLOOR`
         let cap = dec_cap(len);
 
-        // No precondition on the address beyond non-wrapping: 3 is coprime with
-        // 64, so some whole number of groups reaches a boundary from anywhere.
-        // The peel writes `head < 3 * DEC_VEC_IN` bytes into an allocation, and
-        // no allocation wraps the address space.
+        // Any non-wrapping address: 3 is coprime with 64.
         let addr: usize = kani::any();
         kani::assume(addr <= usize::MAX - 3 * DEC_VEC_IN);
 
@@ -522,13 +456,10 @@ mod kani_verification_avx512_vbmi {
             "peel exceeds its documented worst case"
         );
 
-        // Walk the chunk loop, carrying the same `(done, dst_off)` invariant the
-        // tier proofs use.
         let mut left = chars;
         let mut d = done;
         let mut o = dst_off;
         while left > 0 {
-            // The kernel's second loop condition, which must still hold.
             assert!(
                 rem - (chars - left) >= DEC_QUAD_MIN,
                 "peel would stop early, leaving dst unaligned"
@@ -554,7 +485,6 @@ mod kani_verification_avx512_vbmi {
             left -= take;
         }
 
-        // The peel wrote exactly the bytes the alignment calculation asked for.
         assert_eq!(o, dst_off + head, "peel wrote something other than `head`");
         assert_eq!(d, done + chars);
         assert!(
@@ -563,13 +493,8 @@ mod kani_verification_avx512_vbmi {
         );
     }
 
-    /// Inductive step for the decoder's streaming tier.
-    ///
-    /// Its store obligation is *stronger* than the ordinary quad tier's, not
-    /// weaker: three whole 64-byte stores covering exactly 192 bytes, where the
-    /// ordinary tier's first three overhang their 48 by 16 and rely on the next
-    /// store to rewrite it. Nothing here overhangs, so the masked final store
-    /// disappears along with the overhang.
+    /// Inductive step for the decoder's streaming tier: three whole stores
+    /// covering exactly one iteration, with no overhang.
     #[kani::proof]
     fn check_vbmi_dec_stream_step() {
         let len: usize = kani::any();
@@ -581,8 +506,6 @@ mod kani_verification_avx512_vbmi {
 
         let addr: usize = kani::any();
         kani::assume(addr % DEC_VEC_IN == 0); // the loop's own re-tested guard
-        // One iteration's stores fit in the allocation behind `dst`, which
-        // cannot wrap the address space.
         kani::assume(addr <= usize::MAX - DEC_QUAD_OUT);
 
         assert!(
@@ -609,16 +532,10 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(rem - DEC_QUAD_IN, len - (done + DEC_QUAD_IN));
     }
 
-    // Layer 2 — kernel proofs: run the real code over symbolic bytes (the
-    // gather/multishift bit extraction, the alphabet permute, the reverse LUT,
-    // the validity accumulator). Layer 1 owns the loop arithmetic, so each of
-    // these needs only enough length to reach its tiers once. Buffers are the
-    // exact public-API capacities, so any real overrun fails.
-    //
-    // The quad tiers are deliberately absent: 256 symbolic characters through
-    // four `vpermi2b` lookups is out of CBMC's reach, and a quad iteration is
-    // four copies of the vector these harnesses do cover, with the offsets that
-    // Layer 1 proves. That gap is stated in the README rather than papered over.
+    // Layer 2, kernel proofs: the real code over symbolic bytes, against the
+    // `refcodec` oracle. Each tier is reached once; buffers are the exact
+    // public-API capacities. The quad tiers are out of CBMC's reach (see the
+    // README); they repeat the single-vector body at Layer 1's offsets.
 
     /// One single-tier vector (48 bytes), one masked vector (15 bytes), and a
     /// 1-byte scalar tail — every encode tier below the quad, in one harness.
@@ -631,8 +548,7 @@ mod kani_verification_avx512_vbmi {
     /// one masked decode vector plus a scalar group.
     const ROUNDTRIP_LEN: usize = 48;
 
-    // Guard: a length below its tier's threshold would prove nothing but the
-    // scalar fallback. Fail the build rather than quietly verify less.
+    // A length below its tier's threshold would only verify scalar.
     const _: () = assert!(
         ENC_KERNEL_LEN >= ENC_SINGLE_MIN
             && ENC_KERNEL_LEN < ENC_QUAD_MIN
@@ -664,9 +580,7 @@ mod kani_verification_avx512_vbmi {
     const ROUNDTRIP_ENC_CAP: usize = TURBO_STANDARD.encoded_len(ROUNDTRIP_LEN);
     const ROUNDTRIP_DEC_CAP: usize = TURBO_STANDARD.decoded_len_estimate(ROUNDTRIP_ENC_CAP);
 
-    /// The vectorized encoder agrees with [`refcodec`] — RFC 4648 §4 written out
-    /// straight — on every input of this length. That is a stronger property
-    /// than a round-trip, which cannot see an encode bug the decoder inverts.
+    /// The encoder agrees with [`refcodec`] on every input of [`ENC_KERNEL_LEN`] bytes.
     fn encode_matches_ref(url_safe: bool) {
         let alphabet = crate::alphabet::builtin(url_safe);
         let config = Config {
@@ -684,47 +598,10 @@ mod kani_verification_avx512_vbmi {
         assert_eq!(vbmi_out, ref_out, "kernel disagrees with RFC 4648");
     }
 
-    #[kani::proof]
-    #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
-    #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
-    #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
-    #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
-    #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
-    #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
-    #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
-    #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
-    #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
-    #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
-    fn check_vbmi_encode_matches_ref_standard() {
-        encode_matches_ref(false);
-    }
-
-    #[kani::proof]
-    #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
-    #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
-    #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
-    #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
-    #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
-    #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
-    #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
-    #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
-    #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
-    #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
-    fn check_vbmi_encode_matches_ref_url_safe() {
-        encode_matches_ref(true);
-    }
-
-    /// The vectorized decoder agrees with [`refcodec`] over every input of
-    /// length `N`, which pins *rejection* as well as value — including VBMI's
-    /// second rejection route, where a byte >= 0x80 aliases into the 128-entry
-    /// table via bit 6 and has to be caught by the accumulator's other half.
-    /// Symbolic bytes cover all 256 values in every lane at once.
-    ///
-    /// Error *kinds* are deliberately not compared: the vector path ORs every
-    /// lane's verdict into one accumulator and reports it before the scalar
-    /// tail ever runs, so an input that is both mis-sized and mis-charactered
-    /// can legitimately be `InvalidLength` for one and `InvalidCharacter` for
-    /// the other. Rejecting it at all is the contract.
+    /// The decoder agrees with [`refcodec`] on every `N`-character input,
+    /// rejections included (bytes `>= 0x80`, which alias into the 128-entry
+    /// table, among them). Error variants are not compared: the vector path
+    /// reports characters before the tail sees the length.
     fn decode_matches_ref<const N: usize, const CAP: usize>() {
         let alphabet = crate::alphabet::builtin(kani::any());
         let config = Config {
@@ -737,74 +614,21 @@ mod kani_verification_avx512_vbmi {
         let mut ref_out = [0u8; CAP];
 
         let vbmi = unsafe { decode_slice_avx512_vbmi(&config, &input, &mut vbmi_out) };
-        let expected = refcodec::decode(alphabet, &input, &mut ref_out);
-
-        match expected {
+        match refcodec::decode(alphabet, &input, &mut ref_out) {
             Ok(n) => {
                 assert_eq!(vbmi, Ok(n), "kernel rejected a valid encoding");
-                assert_eq!(
-                    &vbmi_out[..n],
-                    &ref_out[..n],
-                    "kernel decoded to bytes RFC 4648 does not"
-                );
+                assert_eq!(&vbmi_out[..n], &ref_out[..n], "kernel decoded differently");
             }
             Err(_) => assert!(vbmi.is_err(), "kernel accepted an invalid encoding"),
         }
     }
 
-    #[kani::proof]
-    #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
-    #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
-    #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
-    #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
-    #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
-    #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
-    #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
-    #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
-    #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
-    #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
-    fn check_vbmi_decode_matches_ref() {
-        decode_matches_ref::<DEC_KERNEL_LEN, DEC_KERNEL_CAP>();
-    }
-
-    #[kani::proof]
-    #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
-    #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
-    #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
-    #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
-    #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
-    #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
-    #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
-    #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
-    #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
-    #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
-    fn check_vbmi_decode_matches_ref_masked() {
-        decode_matches_ref::<DEC_MASKED_KERNEL_LEN, DEC_MASKED_KERNEL_CAP>();
-    }
-
-    /// `Decode(Encode(x)) == x` over every input of [`ROUNDTRIP_LEN`] bytes,
-    /// through both kernels end to end.
+    /// `decode(encode(x)) == x` over every input of [`ROUNDTRIP_LEN`] bytes.
     ///
-    /// **Not in `verification.yml`, deliberately.** It is the most expensive
-    /// harness here by a wide margin: the decoder's input is the *encoder's*
-    /// symbolic output, so CBMC carries the whole encode expression tree through
-    /// a second kernel instead of starting from free bytes. Run it by hand
-    /// (`cargo kani --harness check_vbmi_roundtrip_standard`) when either kernel
-    /// changes shape. The `matches_ref` harnesses are the ones CI runs,
-    /// and they are also the stronger property: a round-trip cannot see an
-    /// encode bug that the decoder happens to invert.
-    #[kani::proof]
-    #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
-    #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
-    #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
-    #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
-    #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
-    #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
-    #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
-    #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
-    #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
-    #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
-    fn check_vbmi_roundtrip_standard() {
+    /// Not in `verification.yml`: carrying the encoder's symbolic output
+    /// through the decoder is far costlier than the `matches_ref` harnesses,
+    /// which are also stronger. Run by hand when either kernel changes shape.
+    fn roundtrip() {
         let config = Config {
             alphabet: crate::alphabet::builtin(false),
             padding: true,
@@ -822,52 +646,39 @@ mod kani_verification_avx512_vbmi {
             assert_eq!(&dec_buf[..dec_len], &input, "roundtrip mismatch");
         }
     }
+
+    /// A Kani proof with every intrinsic the kernels use replaced by its model.
+    macro_rules! kernel_proof {
+        ($(#[$attr:meta])* fn $name:ident() $body:block) => {
+            $(#[$attr])*
+            #[kani::proof]
+            #[kani::stub(_mm512_permutexvar_epi8, m::permutexvar_epi8_model)]
+            #[kani::stub(_mm512_permutex2var_epi8, m::permutex2var_epi8_model)]
+            #[kani::stub(_mm512_multishift_epi64_epi8, m::multishift_epi64_epi8_model)]
+            #[kani::stub(_mm512_maddubs_epi16, m::maddubs_epi16_model)]
+            #[kani::stub(_mm512_madd_epi16, m::madd_epi16_model)]
+            #[kani::stub(_mm512_ternarylogic_epi32, m::ternarylogic_epi32_model)]
+            #[kani::stub(_mm512_movepi8_mask, m::movepi8_mask_model)]
+            #[kani::stub(_mm512_mask_loadu_epi8, m::mask_loadu_epi8_model)]
+            #[kani::stub(_mm512_maskz_loadu_epi8, m::maskz_loadu_epi8_model)]
+            #[kani::stub(_mm512_mask_storeu_epi8, m::mask_storeu_epi8_model)]
+            fn $name() $body
+        };
+    }
+
+    kernel_proof! { fn check_vbmi_encode_matches_ref_standard() { encode_matches_ref(false); } }
+    kernel_proof! { fn check_vbmi_encode_matches_ref_url_safe() { encode_matches_ref(true); } }
+    kernel_proof! { fn check_vbmi_decode_matches_ref() { decode_matches_ref::<DEC_KERNEL_LEN, DEC_KERNEL_CAP>(); } }
+    kernel_proof! {
+        fn check_vbmi_decode_matches_ref_masked() {
+            decode_matches_ref::<DEC_MASKED_KERNEL_LEN, DEC_MASKED_KERNEL_CAP>();
+        }
+    }
+    kernel_proof! { fn check_vbmi_roundtrip_standard() { roundtrip(); } }
 }
 
-/// Rust models of the AVX-512 instructions the VBMI kernels cannot execute
-/// symbolically.
-///
-/// Each is a transcription of the `<operation>` pseudocode published in the
-/// Intel Intrinsics Guide (data version 3.6.9), quoted line for line in the
-/// comments with the Rust statement it became directly beneath it. Nothing is
-/// paraphrased, condensed or "improved": if Intel writes a bit-by-bit loop where
-/// a rotate would do, so does the model, because the comments are the
-/// specification these proofs are checked against and a reader has to be able to
-/// diff them against the guide symbol by symbol.
-///
-/// One systematic departure, and only one. Intel addresses vectors by **bit**
-/// offset — `i := j*8`, then `dst[i+7:i]` for the byte at that offset. Rust
-/// indexes bytes, so every transcription keeps Intel's bit-offset variables
-/// verbatim and divides by 8 at the point of access (`dst[i / 8]`). Where Intel
-/// addresses an individual bit, [`bit`] does it. Lines carrying no Intel text
-/// are marked `NOTE:`.
-///
-/// Two consumers with different appetites. Miri implements almost all of these
-/// itself, so it takes only the three byte permutes it lacks, through the
-/// `cfg(miri)` shims in the parent module — everything else it executes for
-/// real, and the semantics are the Miri developers' problem rather than ours.
-/// Kani cannot execute any of them, so its proofs name the whole set in
-/// `#[kani::stub(...)]`.
-///
-/// Two things hold the models up. First, [`avx512_vbmi_stub_equivalence`] runs
-/// every one of them against the real instruction, on any host that has the
-/// subsets — it skips rather than fails elsewhere, so it costs nothing on a
-/// plain runner and checks everything on a VBMI one. Second, and where that
-/// check has not run, each model is a mechanical transcription of Intel's own
-/// definition of the instruction, kept beside the pseudocode it came from so a
-/// reader can diff the two by eye; a CPU that disagrees with that pseudocode
-/// has an erratum, not a bug this crate could have anticipated. The three Miri
-/// takes are additionally exercised against the `base64` oracle by every run of
-/// the Miri coverage suite below.
-// Every consumer of this module is invisible to rustc's dead-code pass: the
-// Kani proofs reach the models through `#[kani::stub(...)]` attribute
-// arguments, and Miri reaches only the three byte permutes, through the
-// `cfg(miri)` shims in the parent module. So which models look "used" depends
-// on which harness is being compiled, and the answer is never the whole set.
 #[allow(dead_code)]
 #[allow(non_snake_case)]
-// As the AVX2 models: literal-transcription lints, disabled rather than let
-// them reshape the pseudocode.
 #[allow(
     clippy::cast_lossless,
     clippy::cast_possible_truncation,
@@ -1242,21 +1053,15 @@ mod ternarylogic_reconstruction {
     }
 }
 
-/// Checks every model in [`intrinsic_models`] against the real instruction on
-/// AVX-512-VBMI hardware, under plain `cargo test`.
-///
-/// Opportunistic by design: it skips, loudly, on a host without the subsets, so
-/// it is free to run everywhere and does the real work wherever the silicon
-/// turns up — a developer machine, the benchmark box, or a CI runner that
-/// happens to land on VBMI-capable hardware. The `simd-avx512-vbmi` job in
-/// `tests.yml` runs it for exactly that reason and reports which case it hit.
+/// Every model in [`intrinsic_models`] against the real instruction. Skips
+/// without VBMI; the `simd-avx512-vbmi` CI job greps for that skip message.
 #[cfg(all(test, not(miri)))]
 mod avx512_vbmi_stub_equivalence {
     use super::intrinsic_models as model;
     use super::*;
 
-    /// Saturation and sign boundaries, the bit-6/bit-7 selectors the VBMI
-    /// permutes key off, index-shaped bytes, and deterministic noise.
+    /// Saturation and sign boundaries, the bit-6/bit-7 permute selectors,
+    /// index-shaped bytes, and noise.
     fn probes() -> Vec<[u8; 64]> {
         let byte = |i: usize| u8::try_from(i).expect("index below the 64-byte vector width");
 
@@ -1339,8 +1144,7 @@ mod avx512_vbmi_stub_equivalence {
             }
         }
 
-        // Masked memory ops, over a mask that exercises both halves and both
-        // ends of the vector.
+        // Masks covering both halves and both ends of the vector.
         for &k in &[
             0u64,
             1,
@@ -1373,10 +1177,7 @@ mod avx512_vbmi_stub_equivalence {
 
     #[test]
     fn avx512_vbmi_models_match_hardware() {
-        if !(std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vbmi"))
-        {
+        if !crate::simd::testutil::has_avx512_vbmi() {
             eprintln!("skipping: host CPU lacks AVX-512-VBMI");
             return;
         }
@@ -1387,190 +1188,119 @@ mod avx512_vbmi_stub_equivalence {
 #[cfg(all(test, miri))]
 mod miri_avx512_vbmi_coverage {
     use super::*;
-    use crate::simd::testutil::{check_decode, check_decode_exact, check_encode};
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-
-    fn enc(config: &Config, oracle: &impl base64::Engine, len: usize) {
-        check_encode(config, oracle, encode_slice_avx512_vbmi, len);
-    }
-    fn dec(config: &Config, oracle: &impl base64::Engine, len: usize) {
-        check_decode(config, oracle, decode_slice_avx512_vbmi, len);
-    }
-    fn exact(config: &Config, oracle: &impl base64::Engine, len: usize) {
-        check_decode_exact(config, oracle, decode_slice_avx512_vbmi, len);
-    }
-
-    const STD: Config = Config {
-        alphabet: crate::alphabet::builtin(false),
-        padding: true,
-    };
-    const URL: Config = Config {
-        alphabet: crate::alphabet::builtin(true),
-        padding: true,
-    };
-    const NO_PAD: Config = Config {
-        alphabet: crate::alphabet::builtin(false),
-        padding: false,
-    };
-    const NO_PAD_URL: Config = Config {
-        alphabet: crate::alphabet::builtin(true),
-        padding: false,
+    use crate::simd::testutil::{
+        BCRYPT, STD, STD_NO_PAD, URL, URL_NO_PAD, bytes, check_decode_exact, check_encode,
+        oracle_encode,
     };
 
-    /// Tier boundaries, encode. The vector path now runs down to 3 bytes, so
-    /// scalar only ever sees a final 1-2 byte group: quad at >= 256, single at
-    /// >= 64 (a plain load reads 64 to consume 48), masked below that.
-    #[test]
-    fn miri_avx512_vbmi_encode_tier_boundaries() {
-        for &len in &[0, 1, 2, 3, 4, 5, 47, 48, 49, 63, 64, 65, 66, 95, 96] {
-            enc(&STD, &STANDARD, len);
+    fn enc(config: &Config, lens: &[usize]) {
+        for &len in lens {
+            check_encode(config, encode_slice_avx512_vbmi, len);
         }
     }
 
-    #[test]
-    fn miri_avx512_vbmi_encode_quad_tier_boundaries() {
-        for &len in &[190, 192, 255, 256, 257, 259, 448] {
-            enc(&STD, &STANDARD, len);
+    // Exact-sized buffers: VBMI stores never overhang, so this is the strictest
+    // capacity and also covers the public API's estimate.
+    fn dec(config: &Config, lens: &[usize]) {
+        for &len in lens {
+            check_decode_exact(config, decode_slice_avx512_vbmi, len);
         }
     }
 
-    /// The masked tier runs twice whenever the remainder exceeds 48 bytes,
-    /// which is every length whose `len % 48` lands in 49..63 after the single
-    /// tier stops.
+    /// Every tier and handoff, in raw byte lengths. Encode: quad >= 256, single
+    /// >= 64, masked (once or twice) below, inline final group. Decode, in
+    /// characters: quad >= 260, single >= 68, masked >= 8, inline final group.
     #[test]
-    fn miri_avx512_vbmi_encode_masked_tier_two_passes() {
-        for &len in &[51, 54, 60, 62, 63] {
-            enc(&STD, &STANDARD, len);
-            enc(&NO_PAD, &STANDARD_NO_PAD, len);
-        }
+    fn miri_avx512_vbmi_tier_boundaries() {
+        enc(
+            &STD,
+            &[
+                0, 1, 2, 3, 4, 5, 47, 48, 49, 51, 54, 60, 62, 63, 64, 65, 66, 95, 96, 190, 192,
+                193, 240, 255, 256, 257, 259, 384, 448,
+            ],
+        );
+        enc(
+            &STD_NO_PAD,
+            &[1, 3, 48, 49, 51, 54, 60, 62, 63, 96, 192, 193],
+        );
+        enc(&URL, &[100]);
+        enc(&URL_NO_PAD, &[3, 47, 63, 100, 259]);
+
+        dec(
+            &STD,
+            &[
+                0, 1, 2, 3, 4, 5, 6, 45, 48, 49, 50, 51, 52, 66, 96, 144, 192, 193, 194, 195, 196,
+                240, 255, 300, 384, 1000, 1001,
+            ],
+        );
+        dec(
+            &STD_NO_PAD,
+            &[
+                3, 6, 45, 48, 49, 51, 96, 192, 193, 195, 240, 384, 1000, 1001,
+            ],
+        );
+        dec(
+            &URL,
+            &[
+                3, 6, 45, 48, 51, 96, 100, 192, 193, 195, 240, 384, 1000, 1001,
+            ],
+        );
+        dec(&URL_NO_PAD, &[48]);
+
+        // Only the two characters that differ from the standard alphabet.
+        let mut dst = [0u8; 48];
+        let n = unsafe { decode_slice_avx512_vbmi(&URL_NO_PAD, &b"-_".repeat(32), &mut dst) };
+        assert_eq!(n, Ok(48));
+        assert!(dst.chunks(3).all(|c| c == [0xFB, 0xFF, 0xBF]));
     }
 
-    #[test]
-    fn miri_avx512_vbmi_encode_url_safe() {
-        enc(&URL, &URL_SAFE, 100);
-        for &len in &[3, 47, 63, 100, 259] {
-            enc(&NO_PAD_URL, &URL_SAFE_NO_PAD, len);
-        }
-    }
-
-    /// Tier boundaries, decode, in *decoded* byte lengths. The character
-    /// thresholds are 260 / 68 / 8; every tier stops 4 characters short so the
-    /// only group that may carry '=' is always the scalar tail's.
-    #[test]
-    fn miri_avx512_vbmi_decode_tier_boundaries() {
-        for &len in &[0, 1, 2, 3, 4, 5, 6, 45, 48, 49, 50, 51, 52, 66, 96] {
-            dec(&STD, &STANDARD, len);
-        }
-    }
-
-    #[test]
-    fn miri_avx512_vbmi_decode_quad_tier_boundaries() {
-        for &len in &[144, 192, 193, 194, 195, 196, 255, 300] {
-            dec(&STD, &STANDARD, len);
-        }
-    }
-
-    /// The non-temporal streaming tier and its alignment peel.
-    ///
-    /// `NONTEMPORAL_FLOOR` is lowered to 1024 under Miri precisely so this is
-    /// reachable — at the shipped 512 KiB no Miri suite could ever enter it. The
-    /// lengths bracket the gate from both sides and then step across a peel's
-    /// worth of remainder, so the peel is exercised at several `head` values
-    /// rather than only whichever one length 1024 happens to produce.
-    ///
-    /// What Miri can and cannot see here is worth being explicit about: the
-    /// streaming stores themselves become ordinary stores under `cfg(miri)` (see
-    /// `zmm_stream`), so this checks the tier's *addressing* — bounds,
-    /// provenance, and the peel's arithmetic — and not `vmovntdq`'s alignment
-    /// requirement, which only real hardware can fault on. That is what the
-    /// `check_vbmi_*_stream_*` Kani proofs and the runtime alignment re-test in
-    /// the loop guard are for.
+    /// The streaming tier and its peel, its floor lowered to 1024 under Miri.
+    /// Miri checks addressing only: streaming stores become plain stores, so
+    /// `vmovntdq` alignment rests on the Kani proofs and the loop's re-test.
     #[test]
     fn miri_avx512_vbmi_stream_tier() {
-        // Encoder: the gate is on input bytes.
-        for &len in &[1023, 1024, 1025, 1072, 1280] {
-            enc(&STD, &STANDARD, len);
-            enc(&NO_PAD, &STANDARD_NO_PAD, len);
-        }
-        // Decoder: the gate is on input *characters*, so a plain length of 768
-        // is exactly 1024 of them.
-        for &len in &[765, 768, 771, 810, 960] {
-            dec(&STD, &STANDARD, len);
-            exact(&STD, &STANDARD, len);
-            dec(&URL, &URL_SAFE, len);
-        }
+        // The encoder gates on input bytes, the decoder on characters
+        // (768 bytes encode to 1024).
+        let enc_lens = [1023, 1024, 1025, 1072, 1280];
+        enc(&STD, &enc_lens);
+        enc(&STD_NO_PAD, &enc_lens);
+        let dec_lens = [765, 768, 771, 810, 960];
+        dec(&STD, &dec_lens);
+        dec(&URL, &dec_lens);
     }
 
-    /// The alignment peel at every destination misalignment.
-    ///
-    /// This is the test the tier actually needs, and length alone cannot
-    /// provide it: `head` is computed from `dst.addr()`, and every allocation
-    /// Miri hands out is already vector-aligned, so the loop above runs the peel
-    /// with `head == 0` every single time. Offsetting into the buffer is what
-    /// makes `head` non-zero and drives it across all four of the decoder's
-    /// chunk counts.
-    ///
-    /// It also covers the encoder's opposite case. A group emits 4 characters,
-    /// so `dst % 4` never changes and an output starting at an odd address can
-    /// never reach a 64-byte boundary; the kernel detects that and skips the
-    /// tier. Offsets 1, 2, 3, 15, 17, 31 take that branch and must still encode
-    /// correctly — just without streaming.
+    /// The peel at every destination misalignment: Miri's allocations are
+    /// vector-aligned, so only an offset makes `head` non-zero. Odd offsets
+    /// also take the encoder's "can never align" skip.
     #[test]
     fn miri_avx512_vbmi_stream_tier_dst_offsets() {
-        use crate::simd::testutil::bytes;
-        use base64::Engine as _;
-
         const ENC_LEN: usize = 1100;
         const DEC_LEN: usize = 780;
 
         let enc_input = bytes(ENC_LEN);
-        let enc_expected = STANDARD.encode(&enc_input);
+        let enc_expected = oracle_encode(&STD, &enc_input);
         let dec_input = bytes(DEC_LEN);
-        let dec_encoded = STANDARD.encode(&dec_input);
+        let dec_encoded = oracle_encode(&STD, &dec_input);
 
-        for &off in &[0usize, 1, 2, 3, 4, 8, 15, 16, 17, 31, 32, 48, 63] {
+        for off in [0usize, 1, 2, 3, 4, 8, 15, 16, 17, 31, 32, 48, 63] {
             let mut buf = vec![0u8; enc_expected.len() + off];
             unsafe { encode_slice_avx512_vbmi(&STD, &enc_input, &mut buf[off..]) };
-            assert_eq!(
-                &buf[off..],
-                enc_expected.as_bytes(),
-                "encode mismatch at dst offset {off}"
-            );
+            assert_eq!(&buf[off..], enc_expected.as_bytes(), "encode, dst+{off}");
 
-            // Sized to the exact decoded length, so a peel that overran by even
-            // one byte fails here rather than into slack.
             let mut dbuf = vec![0u8; DEC_LEN + off];
             let n =
-                unsafe { decode_slice_avx512_vbmi(&STD, dec_encoded.as_bytes(), &mut dbuf[off..]) }
-                    .expect("valid input failed to decode");
-            assert_eq!(n, DEC_LEN, "decode length at dst offset {off}");
-            assert_eq!(
-                &dbuf[off..off + n],
-                &dec_input[..],
-                "decode mismatch at dst offset {off}"
-            );
+                unsafe { decode_slice_avx512_vbmi(&STD, dec_encoded.as_bytes(), &mut dbuf[off..]) };
+            assert_eq!(n, Ok(DEC_LEN), "decode length, dst+{off}");
+            assert_eq!(&dbuf[off..], &dec_input[..], "decode, dst+{off}");
         }
     }
 
-    #[test]
-    fn miri_avx512_vbmi_decode_url_safe() {
-        let input = b"-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_-_";
-        let mut dst = [0u8; 64];
-        unsafe {
-            decode_slice_avx512_vbmi(&NO_PAD_URL, input, &mut dst).unwrap();
-        }
-        dec(&URL, &URL_SAFE, 100);
-    }
-
-    /// Invalid bytes must be caught in every tier and the scalar tail. Unlike
-    /// the other paths, VBMI has a second rejection route: bytes >= 128 alias
-    /// into the LUT via bit 6, so the accumulator must catch them too. The
-    /// accumulator spans the whole call, so a byte anywhere in the vector
-    /// region still fails the single test after the loops.
+    /// Both rejection routes in every tier: the 0xFF sentinel, and bytes
+    /// `>= 0x80` that alias into the 128-entry table.
     #[test]
     fn miri_avx512_vbmi_decode_error_detection() {
         let mut dst = [0u8; 512];
-        for &(len, bad_at, byte, where_) in &[
+        for &(len, bad_at, byte, tier) in &[
             (260, 0, b'$', "sentinel, quad tier, first byte"),
             (260, 255, b'$', "sentinel, quad tier, last byte"),
             (68, 63, b'?', "sentinel, single tier"),
@@ -1578,215 +1308,104 @@ mod miri_avx512_vbmi_coverage {
             (260, 0, 0x80u8, "high bit, quad tier"),
             (68, 0, 0xFF, "high bit, single tier"),
             (12, 0, 0x80u8, "high bit, masked tier"),
-            (68, 65, b'?', "scalar tail"),
+            (68, 65, b'?', "final group"),
         ] {
             let mut input = vec![b'A'; len];
             input[bad_at] = byte;
             let res = unsafe { decode_slice_avx512_vbmi(&STD, &input, &mut dst) };
-            assert!(res.is_err(), "missed invalid byte in {where_}");
+            assert!(res.is_err(), "missed invalid byte in {tier}");
         }
     }
 
-    #[test]
-    fn miri_avx512_vbmi_roundtrip_standard() {
-        for &len in &[48, 96, 192, 193, 240, 384] {
-            enc(&STD, &STANDARD, len);
-            dec(&STD, &STANDARD, len);
-        }
-    }
-
-    #[test]
-    fn miri_avx512_vbmi_no_padding() {
-        for &len in &[1, 3, 48, 49, 63, 96, 192, 193] {
-            enc(&NO_PAD, &STANDARD_NO_PAD, len);
-        }
-        for &len in &[3, 6, 48, 49, 51, 96, 192, 193] {
-            dec(&NO_PAD, &STANDARD_NO_PAD, len);
-        }
-    }
-
-    /// Masked-store regression: every chunk-boundary length must decode into an
-    /// exactly-sized buffer without overrunning, for both alphabets and
-    /// padded/unpadded input.
-    #[test]
-    fn miri_avx512_vbmi_decode_exact_buffer_boundaries() {
-        for &len in &[3, 6, 45, 48, 51, 96, 192, 193, 195, 240, 384, 1000, 1001] {
-            exact(&STD, &STANDARD, len);
-            exact(&URL, &URL_SAFE, len);
-            exact(&NO_PAD, &STANDARD_NO_PAD, len);
-        }
-    }
-
-    /// A custom alphabet drives the same kernel as the built-ins — both are
-    /// pure `vpermb` / `vpermi2b` table lookups — so what needs covering is the
-    /// one value that is *not* shared: the masked step's backfill character,
-    /// which must come from the alphabet in play. This alphabet contains
-    /// neither `'A'` (the old hard-coded filler) nor `+`/`/`, so a filler
-    /// regression fails validation instead of passing silently.
+    /// The masked step's filler must come from the alphabet in play; bcrypt
+    /// has no `A`, so a hard-coded filler fails validation here.
     #[test]
     fn miri_avx512_vbmi_custom_alphabet() {
-        let oracle = base64::engine::GeneralPurpose::new(
-            &base64::alphabet::Alphabet::new(CUSTOM_CHARS).expect("valid oracle alphabet"),
-            base64::engine::general_purpose::PAD,
-        );
-        // Lengths spanning the quad, single and masked tiers, and the masked
-        // decode step that backfills a partial vector.
-        for &len in &[1, 3, 45, 48, 51, 96, 192, 259] {
-            enc(&CUSTOM, &oracle, len);
-            dec(&CUSTOM, &oracle, len);
-            exact(&CUSTOM, &oracle, len);
-        }
+        let lens = [1, 3, 45, 48, 51, 96, 192, 259];
+        enc(&BCRYPT, &lens);
+        dec(&BCRYPT, &lens);
     }
 }
-
-/// The bcrypt/crypt(3) alphabet, shared by the Miri and hardware suites.
-#[cfg(test)]
-const CUSTOM_CHARS: &str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-
-#[cfg(test)]
-static CUSTOM_ALPHABET: crate::Alphabet =
-    match crate::Alphabet::new(b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
-    {
-        Some(a) => a,
-        None => unreachable!(),
-    };
-
-#[cfg(test)]
-const CUSTOM: Config = Config {
-    alphabet: &CUSTOM_ALPHABET,
-    padding: true,
-};
 
 #[cfg(all(test, not(miri)))]
 mod avx512_vbmi_hardware_coverage {
     use super::*;
-    use crate::simd::testutil::check_decode_exact;
-    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE};
+    use crate::simd::testutil::{
+        BCRYPT, BCRYPT_NO_PAD, BUILTINS, STD, URL, bytes, check_decode_exact, check_encode,
+        check_rejects_invalid, has_avx512_vbmi, oracle_encode,
+    };
 
-    /// The same exact-buffer masked-store regression the Miri suite runs, but on
-    /// real AVX-512-VBMI silicon (skipped when the host CPU lacks it).
+    macro_rules! require_vbmi {
+        () => {
+            if !has_avx512_vbmi() {
+                eprintln!("skipping: host CPU lacks AVX-512-VBMI");
+                return;
+            }
+        };
+    }
+
+    /// Every length through all tiers and handoffs, plus large ones, for every
+    /// built-in config and a custom alphabet, decoding into exact buffers.
     #[test]
-    fn hw_avx512_vbmi_decode_exact_buffer_boundaries() {
-        if !(std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vbmi"))
-        {
-            eprintln!("skipping: host CPU lacks AVX-512-VBMI");
-            return;
-        }
-
-        let standard = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        let url_safe = Config {
-            alphabet: crate::alphabet::builtin(true),
-            padding: true,
-        };
-        let no_pad = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: false,
-        };
-
-        for &len in &[3, 6, 45, 48, 51, 96, 192, 193, 195, 240, 384, 1000, 1001] {
-            check_decode_exact(&standard, &STANDARD, decode_slice_avx512_vbmi, len);
-            check_decode_exact(&url_safe, &URL_SAFE, decode_slice_avx512_vbmi, len);
-            check_decode_exact(&no_pad, &STANDARD_NO_PAD, decode_slice_avx512_vbmi, len);
+    fn hw_avx512_vbmi_length_sweep() {
+        require_vbmi!();
+        let configs = BUILTINS.into_iter().chain([BCRYPT, BCRYPT_NO_PAD]);
+        for config in configs {
+            for len in (0..=600).chain([1_000, 1_001, 4_099, 100_003]) {
+                check_encode(&config, encode_slice_avx512_vbmi, len);
+                check_decode_exact(&config, decode_slice_avx512_vbmi, len);
+            }
         }
     }
 
-    /// The non-temporal tier, on real silicon, at the threshold *this* machine
-    /// picks.
-    ///
-    /// Miri covers the tier's addressing at its lowered floor, but it cannot
-    /// cover `vmovntdq`'s alignment requirement — only hardware faults on that
-    /// — and since [`nontemporal_min`] is derived from the last-level cache,
-    /// the length that reaches the tier is a property of the machine rather
-    /// than a constant a test could hard-code. So the test asks the kernel
-    /// where its gate is and brackets it, at every destination misalignment the
-    /// alignment peel has to cope with: offset 0 is the case that is right by
-    /// accident, and the odd offsets are the ones where the encoder must detect
-    /// that no whole number of 4-character groups ever reaches a 64-byte
-    /// boundary and skip the tier instead.
-    ///
-    /// Skipped when the host's cache puts the gate somewhere a unit test has no
-    /// business allocating.
+    /// Every non-alphabet byte at the edges of each tier. 300 bytes encode to
+    /// 400 characters: one quad, two singles, a masked step of 12, then the
+    /// inline final group.
+    #[test]
+    fn hw_avx512_vbmi_decode_rejects_invalid_in_every_tier() {
+        require_vbmi!();
+        for config in [STD, URL, BCRYPT] {
+            check_rejects_invalid(
+                &config,
+                decode_slice_avx512_vbmi,
+                300,
+                &[0, 255, 256, 319, 320, 383, 384, 395, 396, 399],
+            );
+        }
+    }
+
+    /// The streaming tier on silicon, at the gate this machine's LLC selects,
+    /// across destination misalignments (odd ones take the encoder's skip).
     #[test]
     fn hw_avx512_vbmi_stream_tier_at_runtime_threshold() {
-        use crate::simd::testutil::bytes;
-        use base64::Engine as _;
-
-        if !(std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vbmi"))
-        {
-            eprintln!("skipping: host CPU lacks AVX-512-VBMI");
-            return;
-        }
+        require_vbmi!();
         let gate = super::nontemporal_min();
         if gate > 64 << 20 {
             eprintln!("skipping: streaming gate at {gate} bytes is too large to allocate");
             return;
         }
 
-        let standard = Config {
-            alphabet: crate::alphabet::builtin(false),
-            padding: true,
-        };
-        // Generated once at the longest length any case needs and sliced, so
-        // the test is dominated by the kernel rather than by input generation.
         let lengths = [gate - 1, gate, gate + 1, gate + 129];
-        let longest = gate + 129;
-        let pool = bytes(longest);
-        let dec_pool = bytes(longest / 4 * 3 + 129);
+        let pool = bytes(gate + 129);
 
         for off in [0usize, 1, 2, 8, 15, 16, 17, 30, 31] {
             for len in lengths {
-                // The encoder's gate is on input bytes.
+                // The encoder gates on input bytes.
                 let input = &pool[..len];
-                let expected = STANDARD.encode(input);
+                let expected = oracle_encode(&STD, input);
                 let mut dst = vec![0u8; expected.len() + off];
-                unsafe { encode_slice_avx512_vbmi(&standard, input, &mut dst[off..]) };
-                assert_eq!(
-                    &dst[off..],
-                    expected.as_bytes(),
-                    "stream encode: len {len}, dst+{off}"
-                );
+                unsafe { encode_slice_avx512_vbmi(&STD, input, &mut dst[off..]) };
+                assert_eq!(&dst[off..], expected.as_bytes(), "encode {len}, dst+{off}");
 
-                // The decoder's gate is on input *characters*, so the plain
-                // length is scaled to put that many characters in front of it.
-                let plain = len / 4 * 3;
-                let src = &dec_pool[..plain];
-                let encoded = STANDARD.encode(src);
-                let mut out = vec![0u8; plain + off];
-                let n = unsafe {
-                    decode_slice_avx512_vbmi(&standard, encoded.as_bytes(), &mut out[off..])
-                        .expect("valid input failed to decode")
-                };
-                assert_eq!(n, plain, "stream decode len: {plain}, dst+{off}");
-                assert_eq!(&out[off..], src, "stream decode: len {plain}, dst+{off}");
+                // The decoder gates on characters: `len` of them.
+                let plain = &pool[..len / 4 * 3];
+                let encoded = oracle_encode(&STD, plain);
+                let mut out = vec![0u8; plain.len() + off];
+                let n =
+                    unsafe { decode_slice_avx512_vbmi(&STD, encoded.as_bytes(), &mut out[off..]) };
+                assert_eq!(n, Ok(plain.len()), "decode length {len}, dst+{off}");
+                assert_eq!(&out[off..], plain, "decode {len}, dst+{off}");
             }
-        }
-    }
-
-    /// The custom-alphabet round trip from the Miri suite, on real silicon.
-    #[test]
-    fn hw_avx512_vbmi_custom_alphabet() {
-        if !(std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vbmi"))
-        {
-            eprintln!("skipping: host CPU lacks AVX-512-VBMI");
-            return;
-        }
-
-        let oracle = base64::engine::GeneralPurpose::new(
-            &base64::alphabet::Alphabet::new(CUSTOM_CHARS).expect("valid oracle alphabet"),
-            base64::engine::general_purpose::PAD,
-        );
-        for &len in &[1, 3, 45, 48, 51, 96, 192, 259, 1001] {
-            crate::simd::testutil::check_encode(&CUSTOM, &oracle, encode_slice_avx512_vbmi, len);
-            check_decode_exact(&CUSTOM, &oracle, decode_slice_avx512_vbmi, len);
         }
     }
 }

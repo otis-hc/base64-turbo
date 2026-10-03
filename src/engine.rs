@@ -1,8 +1,4 @@
-//! The [`Engine`] type, the ready-made engines, and the kernel dispatchers.
-//!
-//! An engine is just an alphabet plus two padding rules, so it is `Copy` and
-//! carries no state; all the machinery here is in the two dispatchers, which
-//! pick a kernel per call from the runtime CPU tier and the input length.
+//! [`Engine`], the built-in engines, and the per-call kernel dispatch.
 
 use crate::{Alphabet, Error, alphabet, scalar};
 
@@ -11,19 +7,18 @@ use crate::cpu;
 #[cfg(unsafe_simd)]
 use crate::simd;
 
-/// Internal configuration for the Base64 engine.
+/// What the kernels need to know: the alphabet tables and the padding rule.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Config {
-    /// The alphabet and every lookup table the kernels drive from it.
     pub alphabet: &'static Alphabet,
-    /// If true, writes `=` padding characters to the output.
+    /// Emit `=` on encode, require it on decode.
     pub padding: bool,
 }
 
-/// A high-performance, stateless Base64 encoder/decoder.
+/// A stateless Base64 encoder/decoder: an alphabet plus a padding rule.
 ///
-/// This struct holds the configuration for encoding/decoding (alphabet choice and padding).
-/// It is designed to be immutable and thread-safe.
+/// `Engine` is `Copy` and holds no state, so it can be shared freely across
+/// threads.
 ///
 /// # Examples
 ///
@@ -32,15 +27,11 @@ pub(crate) struct Config {
 /// # {
 /// use base64_turbo::STANDARD;
 ///
-/// let data = b"Hello world";
-///
-/// // Encode to String
-/// let encoded = STANDARD.encode(data);
+/// let encoded = STANDARD.encode(b"Hello world");
 /// assert_eq!(encoded, "SGVsbG8gd29ybGQ=");
 ///
-/// // Decode to Result<Vec<u8>, Error>
 /// let decoded = STANDARD.decode(&encoded).unwrap();
-/// assert_eq!(decoded, data);
+/// assert_eq!(decoded, b"Hello world");
 /// # }
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -49,129 +40,68 @@ pub struct Engine {
     decode_padding_indifferent: bool,
 }
 
-/// Standard Base64 (RFC 4648) with padding (`=`).
-///
-/// Uses the `+` and `/` characters. This is the most common configuration.
-pub const STANDARD: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::STANDARD_TABLE,
-        padding: true,
-    },
-    decode_padding_indifferent: false,
-};
-
-/// Standard Base64 (RFC 4648) **without** padding.
-///
-/// Uses the `+` and `/` characters, but omits trailing `=` signs.
-/// Useful for raw data streams or specific protocol requirements.
-pub const STANDARD_NO_PAD: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::STANDARD_TABLE,
-        padding: false,
-    },
-    decode_padding_indifferent: false,
-};
-
-/// URL-Safe Base64 with padding.
-///
-/// Uses `-` and `_` instead of `+` and `/`. Safe for use in filenames and URLs.
-pub const URL_SAFE: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::URL_SAFE_TABLE,
-        padding: true,
-    },
-    decode_padding_indifferent: false,
-};
-
-/// URL-Safe Base64 **without** padding.
-///
-/// Uses `-` and `_`. Commonly used in JWTs (JSON Web Tokens) and other web standards.
-pub const URL_SAFE_NO_PAD: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::URL_SAFE_TABLE,
-        padding: false,
-    },
-    decode_padding_indifferent: false,
-};
-
-/// Standard Base64 with padding when encoding, accepting padded or unpadded input when decoding.
-///
-/// # Performance
-///
-/// Encoding runs on every kernel, exactly as [`STANDARD`] does. **Decoding is
-/// scalar only**: the vector kernels hand their final group to a tail that owns
-/// the padding and length rules, and that tail assumes one fixed rule, so a
-/// decoder that accepts either shape cannot use them. Reach for this when the
-/// input's padding is genuinely out of your control; prefer [`STANDARD`] or
-/// [`STANDARD_NO_PAD`] on a hot decode path where it is not.
-pub const STANDARD_PAD_INDIFFERENT: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::STANDARD_TABLE,
-        padding: true,
-    },
-    decode_padding_indifferent: true,
-};
-
-/// URL-safe Base64 with padding when encoding, accepting padded or unpadded input when decoding.
-///
-/// # Performance
-///
-/// Decoding is scalar only, for the reason given on
-/// [`STANDARD_PAD_INDIFFERENT`]. Encoding is unaffected.
-pub const URL_SAFE_PAD_INDIFFERENT: Engine = Engine {
-    config: Config {
-        alphabet: &alphabet::URL_SAFE_TABLE,
-        padding: true,
-    },
-    decode_padding_indifferent: true,
-};
-
-/// A zeroed `len`-byte buffer for a dispatcher to fill.
-#[cfg(feature = "std")]
-#[inline]
-fn spare(len: usize) -> Vec<u8> {
-    vec![0u8; len]
+const fn builtin(alphabet: &'static Alphabet, padding: bool, indifferent: bool) -> Engine {
+    Engine {
+        config: Config { alphabet, padding },
+        decode_padding_indifferent: indifferent,
+    }
 }
 
-/// Wraps encoder output (guaranteed ASCII) as a `String` without re-validating.
+/// RFC 4648 §4 alphabet (`+`, `/`) with `=` padding.
+pub const STANDARD: Engine = builtin(&alphabet::STANDARD_TABLE, true, false);
+
+/// RFC 4648 §4 alphabet (`+`, `/`) without padding.
+pub const STANDARD_NO_PAD: Engine = builtin(&alphabet::STANDARD_TABLE, false, false);
+
+/// RFC 4648 §5 URL-safe alphabet (`-`, `_`) with `=` padding.
+pub const URL_SAFE: Engine = builtin(&alphabet::URL_SAFE_TABLE, true, false);
+
+/// RFC 4648 §5 URL-safe alphabet (`-`, `_`) without padding, as used by JWTs.
+pub const URL_SAFE_NO_PAD: Engine = builtin(&alphabet::URL_SAFE_TABLE, false, false);
+
+/// Standard alphabet; pads on encode, accepts padded or unpadded input on decode.
+///
+/// # Performance
+///
+/// Encoding runs on every kernel. **Decoding is scalar only**: the vector
+/// kernels hand their final group to a tail with one fixed padding rule. Prefer
+/// [`STANDARD`] or [`STANDARD_NO_PAD`] on a hot decode path whose input shape
+/// is known.
+pub const STANDARD_PAD_INDIFFERENT: Engine = builtin(&alphabet::STANDARD_TABLE, true, true);
+
+/// URL-safe alphabet; pads on encode, accepts padded or unpadded input on decode.
+///
+/// # Performance
+///
+/// Decoding is scalar only; see [`STANDARD_PAD_INDIFFERENT`].
+pub const URL_SAFE_PAD_INDIFFERENT: Engine = builtin(&alphabet::URL_SAFE_TABLE, true, true);
+
 #[cfg(all(feature = "std", unsafe_simd))]
 #[inline]
 fn into_ascii_string(bytes: Vec<u8>) -> String {
-    // SAFETY: the Base64 alphabet is strictly ASCII, hence valid UTF-8.
+    // SAFETY: every alphabet is ASCII (enforced by `Alphabet::new`), hence UTF-8.
     unsafe { String::from_utf8_unchecked(bytes) }
 }
 
-/// Safe-build counterpart: validate on the way out. The bytes are always ASCII,
-/// so the happy path reuses the buffer's allocation and the `Err` arm is dead.
 #[cfg(all(feature = "std", not(unsafe_simd)))]
 #[inline]
 fn into_ascii_string(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 impl Engine {
     /// Builds an engine over a custom [`Alphabet`].
     ///
-    /// `padding` selects whether encoding appends `=` and whether decoding
-    /// requires it, exactly as it does for the built-in engines; the padding
-    /// character is `=` for every alphabet.
-    ///
-    /// The alphabet must outlive the program because the engines are `Copy` and
-    /// carry no lifetime. [`Alphabet::new`] is a `const fn`, so the usual way
-    /// there is a `static`; an alphabet only known at run time can be given the
-    /// same lifetime with `Box::leak`.
+    /// `padding` selects whether encoding appends `=` and decoding requires it.
+    /// The alphabet must be `'static`; since [`Alphabet::new`] is a `const fn`,
+    /// the usual home is a `static` (a runtime alphabet can use `Box::leak`).
     ///
     /// # Performance
     ///
-    /// A custom alphabet runs on the scalar and AVX-512-VBMI kernels at their
-    /// full speed — both are table lookups, and the tables come from the
-    /// alphabet. The AVX2 and NEON kernels compute characters arithmetically
-    /// from the RFC 4648 layout, so they cannot serve one; those targets fall
-    /// back to the scalar kernel. An alphabet built from the standard or
-    /// URL-safe characters is recognized as such and keeps every kernel.
+    /// The scalar and AVX-512 VBMI kernels are table-driven and run a custom
+    /// alphabet at full speed. AVX2 and NEON derive characters arithmetically
+    /// from the RFC 4648 layout, so on those targets a custom alphabet falls
+    /// back to scalar. An alphabet equal to a built-in one keeps every kernel.
     ///
     /// # Examples
     ///
@@ -194,10 +124,7 @@ impl Engine {
     #[inline]
     #[must_use]
     pub const fn custom(alphabet: &'static Alphabet, padding: bool) -> Self {
-        Self {
-            config: Config { alphabet, padding },
-            decode_padding_indifferent: false,
-        }
+        builtin(alphabet, padding, false)
     }
 
     /// The alphabet this engine encodes and decodes with.
@@ -207,14 +134,18 @@ impl Engine {
         self.config.alphabet
     }
 
-    /// Calculates the buffer size required to encode `input_len` bytes with this engine.
+    /// Returns whether this engine emits padding when encoding.
+    #[inline]
+    #[must_use]
+    pub const fn encode_padding(&self) -> bool {
+        self.config.padding
+    }
+
+    /// Exact output length for encoding `input_len` bytes with this engine.
     ///
-    /// Saturates at `usize::MAX` rather than wrapping, so the result is never a
-    /// too-small buffer size. That bound is unreachable for any input you
-    /// actually hold: a slice is at most `isize::MAX` bytes, and 4/3 of that
-    /// still fits in a `usize`. Only a fabricated `input_len` can saturate, and
-    /// a buffer that size cannot be allocated anyway — the slice APIs turn it
-    /// into [`Error::BufferTooSmall`].
+    /// Saturates at `usize::MAX` instead of wrapping, which only a fabricated
+    /// `input_len` can reach; the slice APIs then report
+    /// [`Error::BufferTooSmall`].
     #[inline]
     #[must_use]
     pub const fn encoded_len(&self, input_len: usize) -> usize {
@@ -228,36 +159,25 @@ impl Engine {
         }
     }
 
-    /// Returns a conservative decoded-length estimate for `encoded_len` Base64 symbols.
+    /// Upper bound on the decoded length of `encoded_len` Base64 characters.
     ///
-    /// The returned size is safe for a decode buffer and can exceed the actual decoded
-    /// length by up to two bytes. This estimate does not depend on the engine's
-    /// configuration, but is a method for API symmetry with [`Engine::encoded_len`].
+    /// May exceed the actual decoded length by up to two bytes. This is the
+    /// buffer size [`Engine::decode_slice`] requires.
     #[inline]
     #[must_use]
     pub const fn decoded_len_estimate(&self, encoded_len: usize) -> usize {
         encoded_len.saturating_add(3) / 4 * 3
     }
 
-    /// Encodes `input` into the provided `output` buffer.
+    /// Encodes `input` into `output` without allocating.
     ///
-    /// This is a "Zero-Allocation" API designed for hot paths. It writes directly
-    /// into the destination slice without creating intermediate `Vec`.
-    ///
-    /// # Arguments
-    ///
-    /// * `input`: The binary data to encode.
-    /// * `output`: A mutable slice to write the Base64 string into.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(usize)`: The actual number of bytes written to `output`.
-    /// * `Err(Error::BufferTooSmall)`: If `output.len()` is less than [`Engine::encoded_len`].
+    /// Returns the number of bytes written, which is always
+    /// [`Engine::encoded_len`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BufferTooSmall`] if `output` is not large enough to hold the
-    /// encoded data (see [`Engine::encoded_len`]).
+    /// [`Error::BufferTooSmall`] if `output` is shorter than
+    /// [`Engine::encoded_len`].
     #[inline]
     pub fn encode_slice<T: AsRef<[u8]>>(
         &self,
@@ -265,42 +185,27 @@ impl Engine {
         output: &mut [u8],
     ) -> Result<usize, Error> {
         let input = input.as_ref();
-        let len = input.len();
-
-        if len == 0 {
+        if input.is_empty() {
             return Ok(0);
         }
 
-        let req_len = self.encoded_len(len);
-        if output.len() < req_len {
-            return Err(Error::BufferTooSmall);
-        }
-
-        // `output` was just checked to be at least `req_len` bytes.
-        Self::encode_dispatch(self, input, &mut output[..req_len]);
-
+        let req_len = self.encoded_len(input.len());
+        let dst = output.get_mut(..req_len).ok_or(Error::BufferTooSmall)?;
+        self.encode_dispatch(input, dst);
         Ok(req_len)
     }
 
-    /// Decodes `input` into the provided `output` buffer.
+    /// Decodes `input` into `output` without allocating.
     ///
-    /// `output` must be at least [`Engine::decoded_len_estimate`] bytes — the
-    /// conservative upper bound, not the exact decoded length. A padded input
-    /// decodes to up to two bytes fewer than the estimate, and a buffer sized to
-    /// that exact result is rejected with [`Error::BufferTooSmall`]; the return
-    /// value reports how much of `output` was actually written.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(usize)`: The actual number of bytes written to `output`.
-    /// * `Err(Error)`: If the input is invalid or the buffer is too small.
+    /// Returns the number of bytes written. `output` must hold at least
+    /// [`Engine::decoded_len_estimate`] bytes — the upper bound, not the exact
+    /// decoded length.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BufferTooSmall`] if `output` is smaller than
-    /// [`Engine::decoded_len_estimate`], or
-    /// [`Error::InvalidLength`] / [`Error::InvalidCharacter`] if `input` is not
-    /// valid Base64.
+    /// [`Error::BufferTooSmall`] if `output` is shorter than
+    /// [`Engine::decoded_len_estimate`]; [`Error::InvalidLength`] or
+    /// [`Error::InvalidCharacter`] if `input` is not valid Base64.
     #[inline]
     pub fn decode_slice<T: AsRef<[u8]>>(
         &self,
@@ -308,74 +213,51 @@ impl Engine {
         output: &mut [u8],
     ) -> Result<usize, Error> {
         let input = input.as_ref();
-        let len = input.len();
-
-        if len == 0 {
+        if input.is_empty() {
             return Ok(0);
         }
 
-        let req_len = self.decoded_len_estimate(len);
-        if output.len() < req_len {
-            return Err(Error::BufferTooSmall);
-        }
-
-        let real_len = Self::decode_dispatch(self, input, &mut output[..req_len])?;
-
-        Ok(real_len)
+        let req_len = self.decoded_len_estimate(input.len());
+        let dst = output.get_mut(..req_len).ok_or(Error::BufferTooSmall)?;
+        self.decode_dispatch(input, dst)
     }
 
-    /// Returns whether this engine emits padding when encoding.
-    #[inline]
-    #[must_use]
-    pub const fn encode_padding(&self) -> bool {
-        self.config.padding
-    }
-
-    /// Allocates a new `String` and encodes the input data into it.
-    ///
-    /// This is the most convenient method for general usage.
+    /// Encodes `input` into a new `String`.
     ///
     /// # Examples
     ///
     /// ```
     /// use base64_turbo::STANDARD;
-    /// let b64 = STANDARD.encode(b"hello");
-    /// assert_eq!(b64, "aGVsbG8=");
+    /// assert_eq!(STANDARD.encode(b"hello"), "aGVsbG8=");
     /// ```
     #[inline]
     #[cfg(feature = "std")]
     pub fn encode<T: AsRef<[u8]>>(&self, input: T) -> String {
         let input = input.as_ref();
-        let output_len = self.encoded_len(input.len());
-        let mut out = spare(output_len);
-        Self::encode_dispatch(self, input, &mut out);
+        let mut out = vec![0u8; self.encoded_len(input.len())];
+        self.encode_dispatch(input, &mut out);
         into_ascii_string(out)
     }
 
-    /// Allocates a new `Vec<u8>` and decodes the input data into it.
+    /// Decodes `input` into a new `Vec<u8>`.
     ///
     /// # Errors
-    /// Returns `Error` if the input contains invalid characters or has an invalid length.
+    ///
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// valid Base64.
     ///
     /// # Examples
     ///
     /// ```
     /// use base64_turbo::STANDARD;
-    /// let bytes = STANDARD.decode("aGVsbG8=").unwrap();
-    /// assert_eq!(bytes, b"hello");
+    /// assert_eq!(STANDARD.decode("aGVsbG8=").unwrap(), b"hello");
     /// ```
     #[inline]
     #[cfg(feature = "std")]
     pub fn decode<T: AsRef<[u8]>>(&self, input: T) -> Result<Vec<u8>, Error> {
         let input = input.as_ref();
-
-        // `spare` gives us the upper-bound-sized buffer; `decode_slice` writes the
-        // decoded prefix and reports its exact length, then `truncate` drops the
-        // unwritten tail. `truncate` is safe on both buffer flavors — for `u8`
-        // there is nothing to run, it just shortens the live length — and on error
-        // the whole buffer is dropped without exposing an unwritten byte.
-        let mut out = spare(self.decoded_len_estimate(input.len()));
-        let written = Self::decode_slice(self, input, &mut out)?;
+        let mut out = vec![0u8; self.decoded_len_estimate(input.len())];
+        let written = self.decode_slice(input, &mut out)?;
         out.truncate(written);
         Ok(out)
     }
@@ -384,23 +266,25 @@ impl Engine {
     #[inline]
     #[cfg(feature = "std")]
     pub fn encode_string<T: AsRef<[u8]>>(&self, input: T, output: &mut String) {
-        output.push_str(&Self::encode(self, input));
+        output.push_str(&self.encode(input));
     }
 
     /// Decodes `input` and appends the result to `output`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidLength`] / [`Error::InvalidCharacter`] if `input` is not
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64. `output` is left unchanged on error.
     #[inline]
     #[cfg(feature = "std")]
     pub fn decode_vec<T: AsRef<[u8]>>(&self, input: T, output: &mut Vec<u8>) -> Result<(), Error> {
         let input = input.as_ref();
         let start = output.len();
-        let estimate = self.decoded_len_estimate(input.len());
-        output.resize(start.saturating_add(estimate), 0);
-        match Self::decode_slice(self, input, &mut output[start..]) {
+        output.resize(
+            start.saturating_add(self.decoded_len_estimate(input.len())),
+            0,
+        );
+        match self.decode_slice(input, &mut output[start..]) {
             Ok(written) => {
                 output.truncate(start + written);
                 Ok(())
@@ -412,63 +296,44 @@ impl Engine {
         }
     }
 
-    // `&self` (a small Copy `Engine`) is kept by-ref for consistency with the
-    // rest of the `Engine` methods, not because the reference is required.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    // A kernel is entered only once it beats scalar, which is not the same as
+    // its vector width. Thresholds are measured through the public API:
+    // AVX2 on Coffee Lake, VBMI on Zen 5.
     #[inline]
-    fn encode_dispatch(&self, input: &[u8], dst: &mut [u8]) {
+    fn encode_dispatch(self, input: &[u8], dst: &mut [u8]) {
         #[cfg(x86_simd)]
         {
             let len = input.len();
             let tier = cpu::tier();
 
-            // Smart degrade by length: a kernel is only worth entering once it
-            // beats the scalar kernel, which is not the same thing as its vector
-            // width. AVX2 encode covers one 24-byte round and hands the rest to
-            // the scalar tail, so below ~44 bytes it is doing a vector round
-            // *and* most of the scalar work; racing the two kernels in one
-            // binary on Coffee Lake, scalar wins by 16% at 32 bytes and 17% at
-            // 40, and AVX2 wins by 15% at 48. Decode has no such gap -- its
-            // vector tier already covers 32 of the 44 characters a 32-byte
-            // input encodes to -- and keeps its own threshold.
-            //
-            // VBMI starts far earlier than that. Its masked tiers and inline
-            // final group mean a short input costs little more than the table
-            // setup, and racing the two kernels directly on Zen 5 puts the
-            // encode crossover between 8 and 12 bytes: at 12 bytes VBMI is
-            // already 20% ahead, at 16 bytes 28%, at 24 bytes 45%. 16 keeps
-            // margin over the measured crossover, since this constant is shared
-            // with Intel parts that were not measured.
             #[cfg(b64_avx512)]
             if len >= 16 && tier == cpu::AVX512_VBMI {
-                // VBMI fast-path: vpermb replaces the 8-instruction char mapping.
-                // SAFETY: tier() confirmed AVX-512F/BW/VBMI on this CPU.
+                // SAFETY: `tier()` confirmed AVX-512 F/BW/VBMI; `dst` is `encoded_len`.
                 unsafe { simd::encode_slice_avx512_vbmi(&self.config, input, dst) };
                 return;
             }
+            // Below 48 bytes AVX2 runs one vector round plus most of the scalar
+            // work, and loses to plain scalar.
             #[cfg(b64_avx2)]
             if len >= 48 && tier >= cpu::AVX2 && self.config.alphabet.has_arithmetic_kernels() {
-                // SAFETY: tier() confirmed AVX2 on this CPU.
+                // SAFETY: `tier()` confirmed AVX2; `dst` is `encoded_len`.
                 unsafe { simd::encode_slice_avx2(&self.config, input, dst) };
                 return;
             }
         }
 
-        // NEON path (aarch64): compile-time dispatch, no runtime detection.
         #[cfg(b64_neon)]
         if input.len() >= 16 && self.config.alphabet.has_arithmetic_kernels() {
-            // SAFETY: NEON is baseline on aarch64.
+            // SAFETY: NEON is baseline on aarch64; `dst` is `encoded_len`.
             unsafe { simd::encode_slice_neon(&self.config, input, dst) };
             return;
         }
 
-        // Fallback: Scalar / non-SIMD target / short inputs.
         scalar::encode_slice(&self.config, input, dst);
     }
 
-    #[allow(clippy::trivially_copy_pass_by_ref)]
     #[inline]
-    fn decode_dispatch(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+    fn decode_dispatch(self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
         if self.decode_padding_indifferent {
             return scalar::decode_slice_forgiving(&self.config, input, dst);
         }
@@ -478,224 +343,170 @@ impl Engine {
             let len = input.len();
             let tier = cpu::tier();
 
-            // As in `encode_dispatch`, the masked tails let VBMI start earlier
-            // than AVX2. `len` is characters here.
-            //
-            // This one has to be measured through the allocating API, not by
-            // racing the two kernels in a loop: back to back, VBMI already wins
-            // at 24 characters, but interleaved with an allocation the way a
-            // real caller runs it, 24 characters is 23% *slower* and only 28 and
-            // up come out ahead (+7%). A tight loop keeps the lookup vectors and
-            // the branch history hot in a way that one short call does not.
+            // Measured interleaved with an allocation, as real callers run it;
+            // a tight loop keeps the LUTs hot and puts the crossover lower.
             #[cfg(b64_avx512)]
             if len >= 28 && tier == cpu::AVX512_VBMI {
-                // VBMI fast-path: vpermi2b collapses decode+validate to ~4 instructions.
-                // SAFETY: tier() confirmed AVX-512F/BW/VBMI on this CPU.
+                // SAFETY: `tier()` confirmed AVX-512 F/BW/VBMI; `dst` is `decoded_len_estimate`.
                 return unsafe { simd::decode_slice_avx512_vbmi(&self.config, input, dst) };
             }
             #[cfg(b64_avx2)]
             if len >= 36 && tier >= cpu::AVX2 && self.config.alphabet.has_arithmetic_kernels() {
-                // SAFETY: tier() confirmed AVX2 on this CPU.
+                // SAFETY: `tier()` confirmed AVX2; `dst` is `decoded_len_estimate`.
                 return unsafe { simd::decode_slice_avx2(&self.config, input, dst) };
             }
         }
 
-        // NEON path (aarch64): compile-time dispatch, no runtime detection.
-        // Its single tier is a 16-in/12-out block plus a 4-byte read-ahead
-        // margin (see `neon::decode_slice_neon`), so it needs 20 bytes to run.
+        // One 16-character block plus the 5-character read-ahead margin.
         #[cfg(b64_neon)]
-        if input.len() >= 20 && self.config.alphabet.has_arithmetic_kernels() {
-            // SAFETY: NEON is baseline on aarch64.
+        if input.len() >= 21 && self.config.alphabet.has_arithmetic_kernels() {
+            // SAFETY: NEON is baseline on aarch64; `dst` is `decoded_len_estimate`.
             return unsafe { simd::decode_slice_neon(&self.config, input, dst) };
         }
 
-        // Fallback: Scalar / non-SIMD target / short inputs.
         scalar::decode_slice(&self.config, input, dst)
     }
 
-    /// Raw access to the direct AVX2 encoding logic.
-    ///
-    /// # Safety
-    ///
-    /// - `dst` must point to a mutable region with sufficient capacity. The required size
-    ///   depends on `config.padding`:
-    ///   - With padding: `input.len().div_ceil(3) * 4`
-    ///   - Without padding: `(input.len() * 4).div_ceil(3)`
-    ///   - Prefer [`Engine::encoded_len`] to compute it.
-    /// - The caller must ensure the target CPU supports AVX2 at runtime. Running this on a CPU
-    ///   without AVX2 causes an illegal instruction crash.
-    ///
-    /// Custom alphabets fall back to the scalar kernel because AVX2's character mapping is
-    /// specialized for the two RFC 4648 alphabets.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::encode`]) unless you need this bypass.
-    #[cfg(all(b64_avx2, feature = "unstable"))]
-    pub unsafe fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) {
-        if !self.config.alphabet.has_arithmetic_kernels() {
-            scalar::encode_slice(&self.config, input, dst);
-            return;
+    /// Scalar decode honoring this engine's padding mode.
+    #[cfg(feature = "unstable")]
+    fn decode_scalar_any(self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if self.decode_padding_indifferent {
+            scalar::decode_slice_forgiving(&self.config, input, dst)
+        } else {
+            scalar::decode_slice(&self.config, input, dst)
         }
-        // SAFETY: Caller must uphold the contracts documented on this function.
-        unsafe { simd::encode_slice_avx2(&self.config, input, dst) }
     }
 
-    /// Raw access to the direct AVX2 decoding logic.
+    /// Encodes with the scalar kernel directly.
     ///
-    /// # Safety
-    ///
-    /// - `dst` must point to a mutable region with sufficient capacity. Prefer
-    ///   [`Engine::decoded_len_estimate`] to compute it.
-    /// - The caller must ensure the target CPU supports AVX2 at runtime. Running this on a CPU
-    ///   without AVX2 causes an illegal instruction crash.
-    ///
-    /// Custom alphabets fall back to the scalar kernel because AVX2's character mapping is
-    /// specialized for the two RFC 4648 alphabets.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::decode`]) unless you need this bypass.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
-    /// valid Base64.
-    #[cfg(all(b64_avx2, feature = "unstable"))]
-    pub unsafe fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        if !self.config.alphabet.has_arithmetic_kernels() {
-            return scalar::decode_slice(&self.config, input, dst);
-        }
-        // SAFETY: Caller must uphold the contracts documented on this function.
-        unsafe { simd::decode_slice_avx2(&self.config, input, dst) }
-    }
-
-    /// Raw access to the direct AVX-512-VBMI encoding logic, the fastest kernel in the crate.
-    ///
-    /// # Safety
-    ///
-    /// - `dst` must point to a mutable region with sufficient capacity. The required size
-    ///   depends on `config.padding`:
-    ///   - With padding: `input.len().div_ceil(3) * 4`
-    ///   - Without padding: `(input.len() * 4).div_ceil(3)`
-    ///   - Prefer [`Engine::encoded_len`] to compute it.
-    /// - The caller must ensure the target CPU supports the `avx512f`, `avx512bw` and
-    ///   `avx512vbmi` subsets at runtime. Running this without all three causes an illegal
-    ///   instruction crash.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::encode`]) unless you need this bypass.
-    #[cfg(all(b64_avx512, feature = "unstable"))]
-    pub unsafe fn encode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) {
-        // SAFETY: Caller must uphold the contracts documented on this function.
-        unsafe { simd::encode_slice_avx512_vbmi(&self.config, input, dst) }
-    }
-
-    /// Raw access to the direct AVX-512-VBMI decoding logic.
-    ///
-    /// # Safety
-    ///
-    /// - `dst` must point to a mutable region of at least [`Engine::decoded_len_estimate`]
-    ///   bytes. The quad tier's first three stores are unmasked, each overhanging the 48
-    ///   bytes it produces by 16, but the next store in that same iteration rewrites the
-    ///   overhang and the last one is masked, so a step never writes past the 192 bytes it
-    ///   produces. No capacity beyond the estimate is needed.
-    /// - The caller must ensure the target CPU supports the `avx512f`, `avx512bw` and
-    ///   `avx512vbmi` subsets at runtime. Running this without all three causes an illegal
-    ///   instruction crash.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::decode`]) unless you need this bypass.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
-    /// valid Base64.
-    #[cfg(all(b64_avx512, feature = "unstable"))]
-    pub unsafe fn decode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        // SAFETY: Caller must uphold the contracts documented on this function.
-        unsafe { simd::decode_slice_avx512_vbmi(&self.config, input, dst) }
-    }
-
-    /// Raw access to the direct scalar encoding logic.
-    ///
-    /// Unlike the SIMD accessors, this is a **safe** function: the scalar kernel uses no
-    /// `unsafe`, so every write is bounds-checked.
+    /// Safe: the scalar kernel contains no `unsafe`.
     ///
     /// # Panics
     ///
-    /// Panics if `dst` is smaller than the encoded length (a bounds check, not memory
-    /// corruption). Size it with [`Engine::encoded_len`]:
-    /// - With padding: `input.len().div_ceil(3) * 4`
-    /// - Without padding: `(input.len() * 4).div_ceil(3)`
+    /// If `dst` is shorter than [`Engine::encoded_len`].
     #[cfg(feature = "unstable")]
     pub fn encode_scalar(&self, input: &[u8], dst: &mut [u8]) {
         scalar::encode_slice(&self.config, input, dst);
     }
 
-    /// Raw access to the direct scalar decoding logic.
+    /// Decodes with the scalar kernel directly.
     ///
-    /// Like [`Engine::encode_scalar`], this is a **safe** function — the scalar kernel
-    /// contains no `unsafe`, so a too-small `dst` panics on a bounds check rather than
-    /// corrupting memory. Size `dst` with [`Engine::decoded_len_estimate`].
+    /// Safe: the scalar kernel contains no `unsafe`.
     ///
     /// # Panics
     ///
-    /// Panics if `dst` is too small to hold the decoded output.
+    /// If `dst` is too small for the decoded output; size it with
+    /// [`Engine::decoded_len_estimate`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64.
     #[cfg(feature = "unstable")]
     pub fn decode_scalar(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        scalar::decode_slice(&self.config, input, dst)
+        self.decode_scalar_any(input, dst)
     }
 
-    /// Raw access to the direct NEON encoding logic.
+    /// Encodes with the AVX2 kernel directly. Custom alphabets fall back to scalar.
     ///
     /// # Safety
     ///
-    /// - `dst` must point to a mutable region with sufficient capacity. The required size
-    ///   depends on `config.padding`:
-    ///   - With padding: `input.len().div_ceil(3) * 4`
-    ///   - Without padding: `(input.len() * 4).div_ceil(3)`
-    ///   - Prefer [`Engine::encoded_len`] to compute it.
-    /// - NEON is baseline on `aarch64`, so there is no runtime feature to check.
-    ///
-    /// Custom alphabets fall back to the scalar kernel because NEON's character mapping is
-    /// specialized for the two RFC 4648 alphabets.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::encode`]) unless you need this bypass.
-    #[cfg(all(b64_neon, feature = "unstable"))]
-    pub unsafe fn encode_neon(&self, input: &[u8], dst: &mut [u8]) {
+    /// - `dst` must be at least [`Engine::encoded_len`] bytes.
+    /// - The CPU must support AVX2.
+    #[cfg(all(b64_avx2, feature = "unstable"))]
+    pub unsafe fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) {
         if !self.config.alphabet.has_arithmetic_kernels() {
-            scalar::encode_slice(&self.config, input, dst);
-            return;
+            return scalar::encode_slice(&self.config, input, dst);
         }
-        // SAFETY: Caller must uphold the contracts documented on this function.
-        unsafe { simd::encode_slice_neon(&self.config, input, dst) }
+        // SAFETY: upheld by the caller.
+        unsafe { simd::encode_slice_avx2(&self.config, input, dst) }
     }
 
-    /// Raw access to the direct NEON decoding logic.
+    /// Decodes with the AVX2 kernel directly. Custom alphabets and
+    /// pad-indifferent engines fall back to scalar.
     ///
     /// # Safety
     ///
-    /// - `dst` must point to a mutable region of at least [`Engine::decoded_len_estimate`]
-    ///   bytes. Each pack stores a full 16-byte vector for 12 bytes of output, but no
-    ///   vector pass starts unless enough characters remain for the tail to absorb that
-    ///   4-byte overhang, so the estimate is sufficient.
-    /// - NEON is baseline on `aarch64`, so there is no runtime feature to check.
-    ///
-    /// Custom alphabets fall back to the scalar kernel because NEON's character mapping is
-    /// specialized for the two RFC 4648 alphabets.
-    ///
-    /// Prefer the safe higher-level APIs (e.g. [`Engine::decode`]) unless you need this bypass.
+    /// - `dst` must be at least [`Engine::decoded_len_estimate`] bytes.
+    /// - The CPU must support AVX2.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// valid Base64.
+    #[cfg(all(b64_avx2, feature = "unstable"))]
+    pub unsafe fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            return self.decode_scalar_any(input, dst);
+        }
+        // SAFETY: upheld by the caller.
+        unsafe { simd::decode_slice_avx2(&self.config, input, dst) }
+    }
+
+    /// Encodes with the AVX-512 VBMI kernel directly.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be at least [`Engine::encoded_len`] bytes.
+    /// - The CPU must support `avx512f`, `avx512bw` and `avx512vbmi`.
+    #[cfg(all(b64_avx512, feature = "unstable"))]
+    pub unsafe fn encode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) {
+        // SAFETY: upheld by the caller.
+        unsafe { simd::encode_slice_avx512_vbmi(&self.config, input, dst) }
+    }
+
+    /// Decodes with the AVX-512 VBMI kernel directly. Pad-indifferent engines
+    /// fall back to scalar.
+    ///
+    /// # Safety
+    ///
+    /// - `dst` must be at least [`Engine::decoded_len_estimate`] bytes.
+    /// - The CPU must support `avx512f`, `avx512bw` and `avx512vbmi`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// valid Base64.
+    #[cfg(all(b64_avx512, feature = "unstable"))]
+    pub unsafe fn decode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
+        if self.decode_padding_indifferent {
+            return self.decode_scalar_any(input, dst);
+        }
+        // SAFETY: upheld by the caller.
+        unsafe { simd::decode_slice_avx512_vbmi(&self.config, input, dst) }
+    }
+
+    /// Encodes with the NEON kernel directly. Custom alphabets fall back to scalar.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be at least [`Engine::encoded_len`] bytes.
+    #[cfg(all(b64_neon, feature = "unstable"))]
+    pub unsafe fn encode_neon(&self, input: &[u8], dst: &mut [u8]) {
+        if !self.config.alphabet.has_arithmetic_kernels() {
+            return scalar::encode_slice(&self.config, input, dst);
+        }
+        // SAFETY: upheld by the caller.
+        unsafe { simd::encode_slice_neon(&self.config, input, dst) }
+    }
+
+    /// Decodes with the NEON kernel directly. Custom alphabets and
+    /// pad-indifferent engines fall back to scalar.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be at least [`Engine::decoded_len_estimate`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64.
     #[cfg(all(b64_neon, feature = "unstable"))]
     pub unsafe fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        if !self.config.alphabet.has_arithmetic_kernels() {
-            return scalar::decode_slice(&self.config, input, dst);
+        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            return self.decode_scalar_any(input, dst);
         }
-        // SAFETY: Caller must uphold the contracts documented on this function.
+        // SAFETY: upheld by the caller.
         unsafe { simd::decode_slice_neon(&self.config, input, dst) }
     }
 }

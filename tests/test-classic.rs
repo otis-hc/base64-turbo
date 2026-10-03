@@ -566,3 +566,38 @@ fn test_unstable_apis() {
         assert_eq!(&dec[..len], &input, "neon: decode mismatch");
     }
 }
+
+/// The raw kernels must honor a pad-indifferent engine, as the safe API does.
+#[test]
+#[cfg(feature = "unstable")]
+#[cfg(not(miri))]
+fn test_unstable_apis_pad_indifferent() {
+    let input = random_bytes(100); // 100 % 3 == 1, so the padded form ends in "=="
+    let unpadded = REF_STANDARD_NO_PAD.encode(&input);
+    let engine = STANDARD_PAD_INDIFFERENT;
+    let mut dec = vec![0u8; engine.decoded_len_estimate(unpadded.len())];
+
+    let len = engine.decode_scalar(unpadded.as_bytes(), &mut dec).unwrap();
+    assert_eq!(&dec[..len], &input, "scalar");
+
+    #[cfg(b64_avx2)]
+    if std::is_x86_feature_detected!("avx2") {
+        let len = unsafe { engine.decode_avx2(unpadded.as_bytes(), &mut dec) }.unwrap();
+        assert_eq!(&dec[..len], &input, "avx2");
+    }
+
+    #[cfg(b64_avx512)]
+    if std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512vbmi")
+    {
+        let len = unsafe { engine.decode_avx512_vbmi(unpadded.as_bytes(), &mut dec) }.unwrap();
+        assert_eq!(&dec[..len], &input, "avx512-vbmi");
+    }
+
+    #[cfg(b64_neon)]
+    {
+        let len = unsafe { engine.decode_neon(unpadded.as_bytes(), &mut dec) }.unwrap();
+        assert_eq!(&dec[..len], &input, "neon");
+    }
+}

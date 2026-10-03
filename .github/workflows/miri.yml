@@ -17,7 +17,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
-  MIRIFLAGS: "-Zmiri-symbolic-alignment-check"
+  MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-recursive-validation"
 
 jobs:
   miri-check:

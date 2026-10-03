@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## Unreleased
+
+### Fixed
+
+* The unstable raw decoders (`decode_scalar`, `decode_avx2`,
+  `decode_avx512_vbmi`, `decode_neon`) now honor `STANDARD_PAD_INDIFFERENT`
+  and `URL_SAFE_PAD_INDIFFERENT`, instead of rejecting valid unpadded input
+  with `InvalidLength`.
+* `Error::InvalidLength`'s message no longer claims the length must be
+  divisible by 4, which is wrong for unpadded engines.
+* `Alphabet`'s `Debug` output prints its characters as a string rather than
+  wrapped in `Ok(..)`.
+
+### Internal
+
+* Kernel test suites share one set of helpers. New hardware sweeps cover every
+  length up to 600 for AVX-512 VBMI and up to 400 for NEON, and every
+  non-alphabet byte at each tier edge. The AVX2 hardware tests now skip
+  instead of crashing on CPUs without AVX2, and the non-temporal test reaches
+  the tier at this machine's actual threshold.
+* CI runs Miri with strict provenance, symbolic alignment and recursive
+  validation, and MSan with origin tracking plus debug assertions and overflow
+  checks.
+* Comments trimmed throughout; README restructured.
+
 ## 0.5.0
 
 ### Changed — breaking

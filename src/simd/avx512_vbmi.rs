@@ -1,52 +1,16 @@
-//! AVX-512-VBMI Base64. Two VBMI-only instructions carry this path: `vpermb` /
-//! `vpermi2b` replace the plain AVX-512F/BW arithmetic character mapping, and
-//! `vpmultishiftqb` replaces the encoder's shift/mask chain outright.
+//! AVX-512 VBMI kernels.
 //!
-//! The design goal is to retire fewer ops per vector:
+//! Encode is three permutes per 48-byte vector: a `vpermb` gather, one
+//! `vpmultishiftqb` that extracts all eight 6-bit fields, and a `vpermb`
+//! through the alphabet. Decode is a `vpermi2b` reverse lookup with validity
+//! folded into a `vpternlogd` OR tree.
 //!
-//! * encode: gather -> `vpmultishiftqb` -> alphabet `vpermb` is 3 ops per
-//!   48-byte vector, down from 6.
-//! * decode: validity is folded into a `vpternlogd` OR tree, one op per vector,
-//!   replacing the per-vector compare/movemask/kor trio.
+//! Remainders run as masked vector steps (a masked-off lane cannot fault), and
+//! the final group is handled inline: entering the scalar kernel for it cost a
+//! flat ~20 cycles per call on Zen 5. Both permute tables come from the
+//! [`Alphabet`](crate::Alphabet), so custom alphabets run at full speed.
 //!
-//! Both also run their remainder through masked vector passes rather than
-//! handing tens of bytes to the scalar kernel; a masked `vmovdqu8` cannot fault
-//! on a masked-off element, so the loops need no read-ahead slack and scalar
-//! only ever sees the final group — and even that is placed here, by
-//! [`encode_final_group`] / [`decode_final_group`], because entering the scalar
-//! kernel for one group cost a flat ~20 cycles (decode) and ~6-9 (encode),
-//! which is half the cost of a 128-byte decode and 40% of a 512-byte one.
-//!
-//! Both permutes read their control vector — the 64-byte alphabet for encode,
-//! the low 128 entries of the reverse table for decode — straight out of the
-//! `Config`'s [`Alphabet`](crate::Alphabet), so this kernel serves a custom
-//! alphabet at exactly the speed it serves the built-ins.
-//!
-//! Where the tuning stops is microarchitecture-specific, and the two vendors
-//! measured so far do not agree:
-//!
-//! * **Sapphire Rapids** — both kernels are bound by port 5, where every byte
-//!   permute issues, dispatching ~1.0 port-5 uops per cycle on an L1-resident
-//!   input (`uops_dispatched.port_5_11` within 2% of `cycles`).
-//! * **Zen 5** (EPYC 9R45) — port 5 is an Intel structure and the model does not
-//!   carry over. The decoder is *FP-dispatch* bound: ~8 FP ops per 64-character
-//!   vector at 3.98 dispatched per cycle, a flat ceiling. The encoder is neither
-//!   — it is **store bound**, spending 33% of its cycles in dispatch stalls on
-//!   store-queue tokens (`de_dispatch_stall_cycle_dynamic_tokens_part1.store_queue_rsrc_stall`)
-//!   because it writes 4/3 of what it reads, while FP-scheduler stalls are under
-//!   0.5%. Unroll factor was swept there (1/2/4/8) and 4 is the best of them.
-//!
-//! Either way the shuffle chain itself has no slack left to reclaim, and past
-//! the last-level cache neither kernel is compute-bound at all: both sit on
-//! memory bandwidth, encode moving 7/3 bytes of traffic per input byte and
-//! decode 7/4. On the Zen 5 lab box one core tops out at ~56 GiB/s of total
-//! traffic (measured with a hand-rolled non-temporal `memcpy`, against a
-//! ~45 GiB/s pure-read ceiling), which puts a hard roof of ~24 GiB/s on encode
-//! and ~32 GiB/s on decode at 100 MiB no matter what the kernels do — they
-//! reach ~22 and ~29. Unroll factor and software prefetch were both swept again
-//! in that regime and every variant landed within 2% of the shipped loop, so
-//! the only thing that actually moves at these sizes is the write stream — see
-//! [`nontemporal_min`].
+//! Past the LLC both kernels are memory bound; see [`nontemporal_min`].
 
 use crate::{Config, Error};
 
@@ -65,8 +29,7 @@ use core::arch::x86_64::{
     _mm512_setzero_si512, _mm512_storeu_si512, _mm512_ternarylogic_epi32,
 };
 
-// `_mm512_stream_si512`/`_mm_sfence` lower to inline `asm!`, which Miri never
-// executes; the Miri build routes around them (see `zmm_stream`/`sfence`).
+// Miri cannot execute these; see the `zmm_*` shims below.
 #[cfg(all(not(miri), target_arch = "x86"))]
 use core::arch::x86::{
     _mm_sfence, _mm512_multishift_epi64_epi8, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
@@ -78,19 +41,12 @@ use core::arch::x86_64::{
     _mm512_stream_si512,
 };
 
-// Verification: Kani proofs, Intel-pseudocode intrinsic models, and the Miri +
-// hardware coverage suites.
 #[cfg(any(kani, test, miri))]
 mod verify;
 
-// Compile-time lookup tables.
-
-/// `vpermb` control that gathers 48 input bytes into 8 qwords laid out
-/// `[b2,b1,b0, b5,b4,b3, x,x]`. That puts one big-endian input triple in each
-/// qword's bits 0..23 and the next in bits 24..47, which is what makes all
-/// eight 6-bit fields *contiguous* bit runs and so reachable by a single
-/// `vpmultishiftqb`. In the natural little-endian byte order they are not:
-/// the second index of a triple straddles bits 0..1 and 12..15.
+/// `vpermb` control gathering 48 input bytes into 8 qwords of
+/// `[b2,b1,b0, b5,b4,b3, x,x]`, which makes every 6-bit field a contiguous bit
+/// run for `vpmultishiftqb`.
 #[allow(clippy::cast_possible_truncation)] // `q * 6 + 5` is at most 47
 const fn build_encode_gather() -> [u8; 64] {
     let mut t = [0u8; 64];
@@ -112,21 +68,18 @@ const fn build_encode_gather() -> [u8; 64] {
 }
 const VBMI_ENCODE_GATHER: [u8; 64] = build_encode_gather();
 
-/// `vpmultishiftqb` controls: bit offsets 18/12/6/0 for the low triple's four
-/// 6-bit fields and 42/36/30/24 for the high one, in output byte order.
+/// `vpmultishiftqb` bit offsets: 18/12/6/0 for the low triple, 42/36/30/24 for
+/// the high one.
 const VBMI_MULTISHIFT: i64 = 0x181E_242A_0006_0C12_u64.cast_signed();
 
-/// `vpmaddubsw` multiplier that folds each index pair into one 12-bit value:
-/// `even * 64 + odd`. The 32-byte constant it replaces was a repeating
-/// `0x40, 0x01`, which is exactly this broadcast.
+/// `vpmaddubsw` multiplier: each index pair -> `even * 64 + odd`.
 const VBMI_PACK_L1: i16 = 0x0140;
 
-/// `vpmaddwd` multiplier that folds each 12-bit pair into one 24-bit value.
+/// `vpmaddwd` multiplier: each 12-bit pair -> one 24-bit group.
 const VBMI_PACK_L2: i32 = 0x0001_1000;
 
-/// `vpermb` control that compresses the 16 packed dwords (each holding a
-/// big-endian 24-bit triple in its low 3 bytes) into 48 contiguous output
-/// bytes. The top 16 lanes are unused.
+/// `vpermb` control compressing 16 dwords (a big-endian triple in the low 3
+/// bytes of each) into 48 contiguous bytes.
 const VBMI_PACK_SHUFFLE: [i32; 16] = [
     0x0600_0102,
     0x090a_0405,
@@ -146,28 +99,17 @@ const VBMI_PACK_SHUFFLE: [i32; 16] = [
     0,
 ];
 
-/// `vpermi2b` controls for the decoder's streaming packer.
-///
-/// The ordinary packer turns each 64-character vector into 48 bytes with its
-/// own `vpermb` and stores it 48 wide, which `vmovntdq` cannot do — a streaming
-/// store is a whole vector or nothing. Four packed vectors are exactly 192
-/// bytes, so each 64-byte output is drawn from the *pair* of packed vectors
-/// that straddles it: still one shuffle, but three of them instead of four, and
-/// three whole stores instead of three overhanging ones plus a masked one.
-///
-/// It is a worse packer everywhere else — `vpermi2b` costs more port 5 than
-/// `vpermb`, measured -16% on an L1-resident input — so it lives only in the
-/// streaming loop, which is waiting on memory anyway.
+/// `vpermi2b` controls for the streaming decoder: `vmovntdq` only stores whole
+/// vectors, so four packed vectors (192 bytes) become three 64-byte outputs,
+/// each drawn from the pair it straddles. Slower than the `vpermb` packer when
+/// cache-resident, so only the streaming loop uses it.
 #[allow(clippy::cast_possible_truncation)] // every index is < 128 by construction
 const fn build_stream_pack(which: usize) -> [u8; 64] {
     let mut t = [0u8; 64];
     let mut i = 0;
     while i < 64 {
-        // Decoded byte `g` of the 192-byte group lives in packed vector `g / 48`
-        // at index `g % 48`, and inside a packed vector byte `d` is byte
-        // `2 - d % 3` of dword `d / 3` (the triples are big-endian). Bit 6 of a
-        // `vpermi2b` index picks the second source register, so a byte from the
-        // straddling vector is the same index plus 64.
+        // Output byte `g` is byte `2 - d % 3` of dword `d / 3` (`d = g % 48`)
+        // in packed vector `g / 48`; +64 selects the second source.
         let g = which * 64 + i;
         let d = g % DEC_VEC_OUT;
         let src = 4 * (d / 3) + (2 - d % 3);
@@ -182,127 +124,70 @@ const VBMI_STREAM_PACK: [[u8; 64]; 3] = [
     build_stream_pack(2),
 ];
 
-// Stride constants.
-//
-// The Kani index proofs in `verify` reason over this same arithmetic
-// symbolically, and import these rather than restating them, so a stride that
-// changes here changes the proofs too instead of silently drifting out from
-// under them. The derived ones (`*_MIN`) are the point: writing the tier guards
-// as "what the tier consumes, plus the read-ahead margin" is what makes the
-// scalar tail's slack a consequence of the constants rather than a coincidence
-// of three hand-picked literals.
+// Strides. The Kani index proofs in `verify` import these rather than
+// restating them.
 
-/// Bytes a full-width load reads or a full-width store writes.
 const ENC_VEC: usize = 64;
-/// Input bytes one encode vector consumes.
 const ENC_VEC_IN: usize = 48;
-/// Characters one encode vector produces.
 const ENC_VEC_OUT: usize = 64;
-/// Vectors per iteration of the encoder's quad tier.
 const ENC_UNROLL: usize = 4;
-/// Input bytes per quad-tier iteration.
 const ENC_QUAD_IN: usize = ENC_VEC_IN * ENC_UNROLL;
-/// Characters per quad-tier iteration.
 const ENC_QUAD_OUT: usize = ENC_VEC_OUT * ENC_UNROLL;
-/// Quad-tier guard. The binding requirement is only that the last load
-/// (starting 144 bytes in, reading 64) stays in bounds, i.e. 208; this is the
-/// output-sized round number above it, and Layer 1 proves it suffices.
+/// The last quad load ends at byte 208; 256 is the round number above it.
 const ENC_QUAD_MIN: usize = 256;
-/// Single-tier guard: a plain load reads a whole vector to consume 48 of it.
+/// A plain load reads 64 bytes to consume 48.
 const ENC_SINGLE_MIN: usize = ENC_VEC;
-/// Input bytes per Base64 group; the masked tier handles whole groups only.
 const ENC_GROUP: usize = 3;
 
-/// Characters one decode vector consumes, which is also its load width.
 const DEC_VEC_IN: usize = 64;
-/// Bytes one decode vector produces.
 const DEC_VEC_OUT: usize = 48;
-/// Vectors per iteration of the decoder's quad tier.
 const DEC_UNROLL: usize = 4;
-/// Characters per quad-tier iteration.
 const DEC_QUAD_IN: usize = DEC_VEC_IN * DEC_UNROLL;
-/// Bytes per quad-tier iteration.
 const DEC_QUAD_OUT: usize = DEC_VEC_OUT * DEC_UNROLL;
-/// Characters per Base64 group.
 const DEC_GROUP: usize = 4;
-/// Characters every decode tier stops short of the end, so that the final
-/// group — the only one that may legally carry `'='` — is always decided by the
-/// scalar tail, which owns the padding and length rules.
+/// Every tier stops this short of the end, so the final group, the only one
+/// that may hold `=`, is decided by the code that owns the padding rules.
 const DEC_LEAD: usize = 4;
-/// Quad-tier guard: what it consumes, plus the margin.
 const DEC_QUAD_MIN: usize = DEC_QUAD_IN + DEC_LEAD;
-/// Single-tier guard: what it consumes, plus the margin.
 const DEC_SINGLE_MIN: usize = DEC_VEC_IN + DEC_LEAD;
-/// Masked-tier guard: one group, plus the margin.
 const DEC_MASKED_MIN: usize = DEC_GROUP + DEC_LEAD;
 
-/// Store mask selecting the low 48 bytes of a decoded vector.
 const LOW_48: u64 = (1u64 << DEC_VEC_OUT) - 1;
 
-// Non-temporal threshold.
-
-/// Floor on the input length at which either kernel may switch its top tier to
-/// non-temporal stores, and the bound the Kani stream-peel proofs are stated
-/// against.
-///
-/// The tuned threshold is [`nontemporal_min`], which is derived from the
-/// last-level cache and is never below this; the proofs assume only this
-/// weaker gate, so any larger runtime value is covered by them.
-///
-/// The binding requirement is that the gate leave a whole quad step after the
-/// worst-case alignment peel. Otherwise the decoder's peel loop — which stops
-/// if `rem` falls under the quad guard — could exit with `dst` still unaligned,
-/// and the streaming loop it exists for would be skipped entirely. The static
-/// assertion below makes that a consequence of the constants rather than a
-/// coincidence.
+/// Floor of the streaming gate, and the bound the Kani stream-peel proofs
+/// assume. It must leave a whole quad step after the worst-case alignment peel
+/// (asserted below).
 #[cfg(not(miri))]
 const NONTEMPORAL_FLOOR: usize = 512 * 1024;
-/// Lowered under Miri, whose suites run at tiny lengths and would otherwise
-/// never reach the streaming tier or its alignment peel at all. This is the
-/// value that actually needs the assertion below checking.
+/// Lowered so Miri's small inputs reach the streaming tier and its peel.
 #[cfg(miri)]
 const NONTEMPORAL_FLOOR: usize = 1024;
 
-/// Input length at which both kernels switch their top tier to non-temporal
-/// stores: [`super::nontemporal_min`] scaled off the last-level cache, floored
-/// at [`NONTEMPORAL_FLOOR`].
+/// Input length from which the top tier streams. Compared against input bytes
+/// when encoding and characters when decoding; the measured crossover is at
+/// the same input length for both.
 ///
-/// The floor is the value the Kani stream-peel proofs are stated against, and
-/// the scaling can only raise the gate, so any runtime value is covered by
-/// them. See [`super::NONTEMPORAL_LLC_RATIO`] for the measurement behind the
-/// ratio; the value it replaced was a flat 512 KiB tuned on Sapphire Rapids
-/// against a flushed destination — the cold case only, which has no crossover
-/// to find. Carried onto a Zen 5 box with an 8 MiB L3 that put the gate at a
-/// sixteenth of where the resident case turns.
-///
-/// One wrinkle worth knowing: the result is compared against `rem`, which is
-/// input *bytes* in the encoder but input *characters* in the decoder, so one
-/// threshold gates two different working-set footprints (7/3·E against 7/4·C).
-/// The measured crossover lands at the same *input* length for both, so that is
-/// the unit it is expressed in.
+/// Past the LLC each kernel sits on memory bandwidth (~24 GiB/s encode, ~32
+/// decode on one Zen 5 core), and skipping read-for-ownership on the
+/// destination is the only thing left that moves.
 #[inline]
 fn nontemporal_min() -> usize {
     super::nontemporal_min(NONTEMPORAL_FLOOR)
 }
 
-/// Worst-case input each kernel's alignment peel consumes before the streaming
-/// loop starts.
-///
-/// The encoder's peel is one masked step of at most 60 output characters, so 45
-/// input bytes. The decoder's `head` grows by a vector until it is also a whole
-/// number of 3-byte groups, so it tops out at `3 * 64 - 3` output bytes — 252
-/// characters, four masked steps.
+// Worst-case input the alignment peels consume: one masked encode step of at
+// most 60 characters, and at most `3 * 64 - 3` decoded bytes.
 const ENC_PEEL_MAX: usize = (ENC_VEC - 4) / 4 * ENC_GROUP;
 const DEC_PEEL_MAX: usize = (3 * DEC_VEC_IN - 3) / 3 * DEC_GROUP;
 
-// The Kani proofs in `verify` re-derive the same bound symbolically.
 const _: () = assert!(
     NONTEMPORAL_FLOOR >= ENC_QUAD_MIN + ENC_PEEL_MAX
         && NONTEMPORAL_FLOOR >= DEC_QUAD_MIN + DEC_PEEL_MAX,
     "NONTEMPORAL_FLOOR must leave a full quad step after the worst-case alignment peel"
 );
 
-// Miri-compatible VBMI shims
+// Miri cannot run the VBMI permutes or streaming stores, so these route to the
+// Intel-pseudocode models and plain stores under Miri.
 
 #[cfg(miri)]
 use self::verify::intrinsic_models as m;
@@ -346,10 +231,6 @@ unsafe fn zmm_multishift_epi64_epi8(a: __m512i, b: __m512i) -> __m512i {
     }
 }
 
-/// `vmovntdq`, routed through an ordinary store under Miri, whose interpreter
-/// will not execute the real instruction. Exact rather than an approximation:
-/// streaming is a caching hint, not a difference in the value stored or in what
-/// a single-threaded reader observes.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 unsafe fn zmm_stream(dst: *mut __m512i, val: __m512i) {
@@ -363,8 +244,6 @@ unsafe fn zmm_stream(dst: *mut __m512i, val: __m512i) {
     }
 }
 
-/// `sfence`, which orders the non-temporal stores above against later loads.
-/// With none of those under Miri, it is a no-op there too.
 #[inline]
 fn sfence() {
     #[cfg(not(miri))]
@@ -373,16 +252,8 @@ fn sfence() {
     }
 }
 
-/// Encodes the trailing one- or two-byte group without entering the scalar
-/// kernel.
-///
-/// The masked tier consumes every whole triple, so this is all that can be left,
-/// and the handoff costs more than the work: entering `scalar::encode_slice` to
-/// place two bytes measured 6-9 cycles on Zen 5, which a 128-byte encode has
-/// nothing to hide behind.
-///
-/// Returns `false` without writing if `dst` has no room, leaving the caller to
-/// fall back to the scalar kernel.
+/// Encodes the trailing 1-2 bytes inline. Returns `false` without writing if
+/// `dst` lacks room.
 ///
 /// # Safety
 /// `src` must have `left` readable bytes, `left` must be 1 or 2, and `dst`
@@ -419,20 +290,11 @@ unsafe fn encode_final_group(
     true
 }
 
-/// Decodes the trailing four-character group without entering the scalar kernel.
+/// Decodes a trailing four-character group inline, returning the bytes
+/// written (1-3).
 ///
-/// Every tier stops at least [`DEC_LEAD`] short of the end, so the scalar kernel
-/// is otherwise entered on *every* call just to place one group -- a flat ~20
-/// cycles on Zen 5, which is half the cost of a 128-byte decode and 40% of a
-/// 512-byte one.
-///
-/// Only the plain four-character shape is handled, which is what every
-/// well-formed padded input ends with. Anything else -- an unpadded remainder, a
-/// misplaced `=`, a destination with no room -- returns `None` so the caller
-/// falls back to the scalar kernel, which keeps sole ownership of the padding
-/// and length rules.
-///
-/// On success returns the number of bytes written (1, 2 or 3).
+/// Returns `None` for anything else (a misplaced `=`, padding on an unpadded
+/// config, no room) so the scalar kernel applies its rules.
 ///
 /// # Safety
 /// `src` must have four readable characters, and `dst` must be valid for
@@ -448,8 +310,6 @@ unsafe fn decode_final_group(
     let c1 = unsafe { *src.add(1) };
     let c2 = unsafe { *src.add(2) };
     let c3 = unsafe { *src.add(3) };
-    // `=` is legal only as the last one or two characters, and only for a config
-    // that pads at all.
     let pad = usize::from(c2 == b'=') + usize::from(c3 == b'=');
     let shape_ok = c0 != b'=' && c1 != b'=' && (c2 != b'=' || c3 == b'=');
     if !shape_ok || (pad > 0 && !config.padding) || 3 - pad > room {
@@ -460,21 +320,14 @@ unsafe fn decode_final_group(
     let d1 = t[usize::from(c1)];
     let d2 = if c2 == b'=' { 0 } else { t[usize::from(c2)] };
     let d3 = if c3 == b'=' { 0 } else { t[usize::from(c3)] };
-    // Valid entries are 0..=63 and the sentinel is 0xFF, so one test on the OR
-    // covers all four.
     if (d0 | d1 | d2 | d3) >= 0x80 {
         return Some(Err(Error::InvalidCharacter));
     }
-    // A padded group must be canonical: the bits the dropped byte(s) would have
-    // carried have to be zero. `XX==` keeps only the top two bits of `d1`, and
-    // `XXX=` only the top four of `d2`. The scalar kernel rejects a group that
-    // sets the rest, so this path has to as well or the two disagree.
+    // Canonical padding: the dropped bits must be zero, as scalar requires.
     if (pad == 2 && d1 & 0x0F != 0) || (pad == 1 && d2 & 0x03 != 0) {
         return Some(Err(Error::InvalidCharacter));
     }
     let n = (u32::from(d0) << 18) | (u32::from(d1) << 12) | (u32::from(d2) << 6) | u32::from(d3);
-    // The triple sits in bits 0..23, so big-endian bytes 1..3 are exactly the
-    // output and no truncating cast is needed.
     let b = n.to_be_bytes();
     unsafe {
         *dst = b[1];
@@ -488,8 +341,6 @@ unsafe fn decode_final_group(
     Some(Ok(3 - pad))
 }
 
-// VBMI encoder.
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst_slice: &mut [u8]) {
     let mut src = input.as_ptr();
@@ -500,13 +351,11 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
     let gather = unsafe { _mm512_loadu_si512(VBMI_ENCODE_GATHER.as_ptr().cast()) };
     let shifts = _mm512_set1_epi64(VBMI_MULTISHIFT);
 
-    // Full 64-byte alphabet in one ZMM, straight out of the `Alphabet`; vpermb
-    // selects by each index's low 6 bits, so the garbage in each index's top 2
-    // bits needs no masking. Any alphabet works here — it is pure data.
+    // `vpermb` ignores each index's top 2 bits, so they need no masking.
     let alphabet =
         unsafe { _mm512_loadu_si512(config.alphabet.as_bytes().as_ptr().cast::<__m512i>()) };
 
-    /// 48 input bytes in a ZMM -> 64 output characters, in three port-5 ops.
+    // 48 input bytes -> 64 characters.
     macro_rules! encode_vec {
         ($v:expr) => {{
             let raw = $v;
@@ -519,8 +368,7 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
         ($off:expr) => {{ unsafe { _mm512_loadu_si512(src.add($off).cast()) } }};
     }
 
-    /// Quad tier body: 192 input bytes -> 256 output. The last load starts 144
-    /// bytes in and reads 64, so 208 <= 256 bytes are always in bounds.
+    // 192 input bytes -> 256 characters.
     macro_rules! encode_quad {
         ($store:ident) => {{
             let r0 = encode_vec!(load_48!(0));
@@ -537,9 +385,7 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
         }};
     }
 
-    /// One masked step consuming `take` input bytes, which must be a whole
-    /// number of triples and at most 48. Shared by the masked tier and by the
-    /// streaming tier's alignment peel.
+    // `take`: whole groups, at most 48 bytes.
     macro_rules! encode_masked {
         ($take:expr) => {{
             let take = $take;
@@ -555,24 +401,16 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
         }};
     }
 
-    // Both size gates are nested inside the test the quad tier has to make
-    // anyway, so an input with no whole quad in it reaches the single tier after
-    // one compare and pays nothing for either.
     if rem >= ENC_QUAD_MIN {
-        // Streaming tier. `vmovntdq` faults on an unaligned address and every
-        // quad step advances `dst` by 256, so the alignment is decided once, up
-        // front, by encoding whole groups until `dst` reaches a boundary. That
-        // is only reachable at all when `dst` is 4-byte aligned: a group always
-        // emits 4 characters, so `dst % 4` is invariant and an output that
-        // starts at an odd address can never reach a 64-byte boundary.
+        // `vmovntdq` needs 64-byte alignment. One masked peel gets there, but
+        // only from a 4-byte-aligned `dst`, since each group emits 4 characters.
         if rem >= nontemporal_min() && dst.addr().is_multiple_of(4) {
             let head = (ENC_VEC - (dst.addr() & (ENC_VEC - 1))) & (ENC_VEC - 1);
             if head > 0 {
                 encode_masked!(head / 4 * ENC_GROUP);
             }
             debug_assert!(dst.addr().is_multiple_of(ENC_VEC));
-            // The alignment is re-tested rather than assumed, so a peel that
-            // somehow missed cannot turn into a faulting store.
+            // Re-test alignment so a missed peel cannot fault.
             while dst.addr().is_multiple_of(ENC_VEC) && rem >= ENC_QUAD_MIN {
                 encode_quad!(zmm_stream);
             }
@@ -584,8 +422,6 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
         }
     }
 
-    // Single tier: 48 input bytes -> 64 output. A plain load reads 64 bytes to
-    // consume 48, so it needs 64 to exist.
     while rem >= ENC_SINGLE_MIN {
         let r = encode_vec!(load_48!(0));
         unsafe { _mm512_storeu_si512(dst.cast(), r) };
@@ -594,20 +430,12 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
         rem -= ENC_VEC_IN;
     }
 
-    // Masked tier: whole triples only, so no padding logic lands here. `rem` is
-    // now < 64 and `take` is capped at 48, so this runs at most twice.
+    // At most twice: `rem < 64` here.
     while rem >= ENC_GROUP {
         encode_masked!((rem - rem % ENC_GROUP).min(ENC_VEC_IN));
     }
 
-    // Scalar now sees at most the final 1-2 bytes, plus whatever padding the
-    // config asks for.
     let dst_off = unsafe { dst.offset_from(dst_start) }.cast_unsigned();
-
-    // The masked tier above runs until fewer than three bytes are left, so `rem`
-    // already *is* the size of the final partial group. Reading it beats
-    // recovering the same number from the pointers, which is what the scalar
-    // handoff does on entry.
     debug_assert!(rem < ENC_GROUP);
     if rem == 0 {
         return;
@@ -618,34 +446,20 @@ pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst
     unsafe { super::tail::encode(config, input, src, dst_slice, dst_off) };
 }
 
-// VBMI decoder.
-
-/// The lookup vectors the decoder builds once from its `Config` and both of its
-/// top tiers then share.
 #[derive(Clone, Copy)]
 struct DecodeLuts {
-    /// Low and high halves of the 128-byte reverse LUT, for `vpermi2b`.
+    /// The 128-entry reverse table, split for `vpermi2b`.
     lut_lo: __m512i,
     lut_hi: __m512i,
-    /// `vpmaddubsw` / `vpmaddwd` multipliers that fold four 6-bit indices into
-    /// one 24-bit triple.
     pack_l1: __m512i,
     pack_l2: __m512i,
-    /// `vpermb` control that compresses those triples into 48 output bytes.
     pack: __m512i,
-    /// The alphabet's index-0 character, used to backfill the lanes a masked
-    /// step does not read. It has to come from the alphabet in play: a fixed
-    /// `'A'` would decode to the 0xFF sentinel under an alphabet that lacks it
-    /// and fail validation on padding lanes that carry no input.
+    /// The alphabet's index-0 character: a valid filler for masked-off lanes.
     fill: __m512i,
 }
 
-/// One masked decode step, consuming `take` characters — a whole number of
-/// groups, at most 64 — and writing the `take / 4 * 3` bytes they decode to.
-///
-/// The lanes past `take` are backfilled with the alphabet's index-0 character,
-/// so they cannot trip validation. Returns this step's validity evidence for the
-/// caller to fold in.
+/// Decodes `take` characters (whole groups, at most 64). Returns this step's
+/// validity bits for the caller to fold in.
 ///
 /// # Safety
 /// `src` must have `take` characters and `dst` room for `take / 4 * 3` bytes.
@@ -667,23 +481,14 @@ unsafe fn decode_masked_step(
     _mm512_ternarylogic_epi32::<0xFE>(_mm512_setzero_si512(), v, idx)
 }
 
-/// Where the streaming loop left off.
 struct StreamState {
     src: *const u8,
     dst: *mut u8,
     rem: usize,
-    /// Validity evidence for the characters this loop consumed; the caller ORs
-    /// it into its own accumulator.
     bad: __m512i,
 }
 
-/// The decoder's non-temporal top tier: whole 64-byte `vmovntdq` stores, which
-/// need the three-vector packer described on [`VBMI_STREAM_PACK`].
-///
-/// Out of line because it is entered at most once per call, above
-/// [`nontemporal_min`], so the call costs nothing measurable — and keeping it
-/// out of the main kernel keeps that function's register pressure and its
-/// length where they were.
+/// The decoder's streaming tier, using the [`VBMI_STREAM_PACK`] packer.
 ///
 /// # Safety
 /// `src`/`dst` must have `rem` characters and the corresponding output bytes
@@ -698,13 +503,8 @@ unsafe fn decode_stream_loop(
 ) -> StreamState {
     let mut bad = _mm512_setzero_si512();
 
-    // Alignment peel. `vmovntdq` faults on an unaligned address and every step
-    // below advances `dst` by 192, so the alignment is decided once, here, by
-    // decoding whole groups until `dst` reaches a boundary. Unlike the encoder
-    // there is no precondition on where `dst` starts: a group emits 3 bytes and
-    // 3 is coprime with 64, so some whole number of groups reaches a boundary
-    // from *any* address — at most three 64-byte steps of it, hence `head < 192`
-    // and fewer than 256 characters consumed.
+    // Peel to 64-byte alignment. 3 is coprime with 64, so whole groups reach
+    // a boundary from any address within `head < 192` bytes.
     let mut head = (DEC_VEC_IN - (dst.addr() & (DEC_VEC_IN - 1))) & (DEC_VEC_IN - 1);
     while !head.is_multiple_of(3) {
         head += DEC_VEC_IN;
@@ -724,8 +524,7 @@ unsafe fn decode_stream_loop(
     let pack1 = unsafe { _mm512_loadu_si512(VBMI_STREAM_PACK[1].as_ptr().cast()) };
     let pack2 = unsafe { _mm512_loadu_si512(VBMI_STREAM_PACK[2].as_ptr().cast()) };
 
-    // The alignment is re-tested rather than assumed, so a peel that somehow
-    // missed cannot turn into a faulting store.
+    // Re-test alignment so a missed peel cannot fault.
     while dst.addr().is_multiple_of(DEC_VEC_IN) && rem >= DEC_QUAD_MIN {
         let v0 = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
         let v1 = unsafe { _mm512_loadu_si512(src.add(DEC_VEC_IN).cast::<__m512i>()) };
@@ -748,8 +547,6 @@ unsafe fn decode_stream_loop(
         let f2 = fold(i2);
         let f3 = fold(i3);
 
-        // 192 bytes as three whole vectors, each drawn from the pair it
-        // straddles.
         let o0 = unsafe { zmm_permutex2var_epi8(f0, pack0, f1) };
         let o1 = unsafe { zmm_permutex2var_epi8(f1, pack1, f2) };
         let o2 = unsafe { zmm_permutex2var_epi8(f2, pack2, f3) };
@@ -761,7 +558,6 @@ unsafe fn decode_stream_loop(
         dst = unsafe { dst.add(DEC_QUAD_OUT) };
         rem -= DEC_QUAD_IN;
     }
-    // Streaming stores are only ordered against a fence.
     sfence();
 
     StreamState { src, dst, rem, bad }
@@ -778,11 +574,8 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
     let mut dst = dst_start;
     let mut rem = input.len();
 
-    // The low 128 entries of the alphabet's reverse table, across two ZMMs;
-    // vpermi2b picks the register by bit 6 and the byte by the low 6 bits,
-    // covering ASCII 0-127 in one lookup. `Alphabet::new` caps characters at
-    // 0x7E, so those 128 entries hold every valid character of any alphabet and
-    // 0xFF everywhere else.
+    // `Alphabet::new` caps characters at 0x7E, so the low 128 entries hold
+    // every valid one.
     let lut = config.alphabet.decode_table();
     let lut_lo = unsafe { _mm512_loadu_si512(lut.as_ptr().cast()) };
     let lut_hi = unsafe { _mm512_loadu_si512(lut.as_ptr().add(64).cast()) };
@@ -799,12 +592,9 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
         fill: _mm512_set1_epi8(config.alphabet.as_bytes()[0].cast_signed()),
     };
 
-    // A character is bad iff its input byte had bit 7 set (>= 0x80, which
-    // vpermi2b silently aliases into the 128-entry table) or the LUT answered
-    // with the 0xFF sentinel. Either way bit 7 of `input | index` is set, so
-    // OR-ing every input and every index into one accumulator and testing its
-    // sign bits once validates the whole buffer. That is one `vpternlogd` per
-    // vector in place of a compare, a movemask and a mask-OR.
+    // A character is bad iff the input byte (>= 0x80, which `vpermi2b`
+    // aliases) or its index (0xFF sentinel) has bit 7 set, so one OR of all
+    // inputs and indices, tested once at the end, validates everything.
     let mut bad = _mm512_setzero_si512();
 
     macro_rules! fold_vec {
@@ -817,8 +607,7 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
         ($idx:expr) => {{ unsafe { zmm_permutexvar_epi8(pack, fold_vec!($idx)) } }};
     }
 
-    /// The half of a quad step both top tiers share: four loads, four reverse
-    /// lookups, and the validity fold. Yields the four index vectors.
+    // Four loads, four lookups, and the validity fold.
     macro_rules! decode_quad_front {
         () => {{
             let v0 = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
@@ -831,7 +620,7 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
             let i2 = unsafe { zmm_permutex2var_epi8(lut_lo, v2, lut_hi) };
             let i3 = unsafe { zmm_permutex2var_epi8(lut_lo, v3, lut_hi) };
 
-            // 0xFE is the 3-input OR; four of them fold all eight vectors in.
+            // 0xFE is a 3-input OR.
             let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
             let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
             let t2 = _mm512_ternarylogic_epi32::<0xFE>(v3, i3, t0);
@@ -841,18 +630,7 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
         }};
     }
 
-    // Quad tier: 256 input characters -> 192 output bytes. Every tier stops at
-    // least 4 characters short of the end so the final group -- the only one
-    // that may legally carry '=' -- is always decided by the scalar tail, which
-    // owns the padding and length rules.
-    //
-    // As in the encoder, the streaming gate is nested inside the quad tier's own
-    // test, so nothing below 260 characters pays for it.
     if rem >= DEC_QUAD_MIN {
-        // Streaming tier. Unlike the encoder there is no alignment precondition:
-        // a group emits 3 bytes and 3 is coprime with 64, so some whole number
-        // of groups reaches a boundary from *any* destination address. At most
-        // three 64-byte steps of peel are needed, hence `head < 192`.
         if rem >= nontemporal_min() {
             let stream = unsafe { decode_stream_loop(&luts, src, dst, rem) };
             src = stream.src;
@@ -869,9 +647,8 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
             let p2 = pack_vec!(i2);
             let p3 = pack_vec!(i3);
 
-            // Only the last store needs masking: each of the first three
-            // overhangs its 48 bytes by 16, and the very next store in this same
-            // iteration rewrites exactly that overhang.
+            // Each overhang of 16 is rewritten by the next store; only the
+            // last needs a mask.
             unsafe { _mm512_storeu_si512(dst.cast(), p0) };
             unsafe { _mm512_storeu_si512(dst.add(DEC_VEC_OUT).cast(), p1) };
             unsafe { _mm512_storeu_si512(dst.add(2 * DEC_VEC_OUT).cast(), p2) };
@@ -883,7 +660,6 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
         }
     }
 
-    // Single tier: 64 input characters -> 48 output bytes.
     while rem >= DEC_SINGLE_MIN {
         let v = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
         let idx = unsafe { zmm_permutex2var_epi8(lut_lo, v, lut_hi) };
@@ -895,7 +671,6 @@ pub(crate) unsafe fn decode_slice_avx512_vbmi(
         rem -= DEC_VEC_IN;
     }
 
-    // Masked tier.
     if rem >= DEC_MASKED_MIN {
         let take = (rem - DEC_LEAD) & !(DEC_GROUP - 1);
         bad = _mm512_or_si512(bad, unsafe { decode_masked_step(&luts, src, dst, take) });

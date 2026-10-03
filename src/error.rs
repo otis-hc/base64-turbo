@@ -1,48 +1,32 @@
-//! The error type shared by every encode and decode entry point.
-
-/// Errors that can occur during Base64 encoding or decoding operations.
+/// Errors returned by the encode and decode entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The input length is invalid for Base64 decoding.
+    /// The input length is not a valid Base64 length for this engine.
     ///
-    /// Base64 encoded data (with padding) must strictly have a length divisible by 4.
-    /// If the input string is truncated or has incorrect padding length, this error is returned.
+    /// A padded engine requires a multiple of 4; an unpadded one rejects a
+    /// final group of a single character.
     InvalidLength,
 
-    /// An invalid character was encountered during decoding.
+    /// The input contains a byte outside the engine's alphabet, or a `=` where
+    /// padding is not allowed.
     ///
-    /// This occurs if the input contains bytes that do not belong to the
-    /// selected Base64 alphabet — symbols outside the chosen character set, or
-    /// a `=` in a position the config does not allow.
-    ///
-    /// # Which variant a misplaced `=` produces
-    ///
-    /// Malformed padding is rejected by every configuration, but *which* of
-    /// [`Error::InvalidLength`] and [`Error::InvalidCharacter`] comes back is
-    /// deliberately unspecified and may change between releases. It depends on
-    /// which kernel met the character: the vector tiers map `=` to the same
-    /// invalid-symbol sentinel as any other foreign byte, while the scalar tail
-    /// that owns the padding rules reads a stray `=` as a length error. Match on
-    /// `is_err()`, not on the variant, when validating untrusted input.
+    /// Which of [`Error::InvalidLength`] and [`Error::InvalidCharacter`] a
+    /// misplaced `=` produces is unspecified and may change between releases:
+    /// it depends on which kernel met it. Match on `is_err()`, not on the
+    /// variant, when validating untrusted input.
     InvalidCharacter,
 
-    /// The provided output buffer is too small to hold the result.
-    ///
-    /// This error is returned by the slice APIs (e.g., `encode_slice`, `decode_slice`)
-    /// when the destination slice passed by the user does not have enough capacity
-    /// to store the encoded or decoded data.
+    /// The output buffer passed to a slice API is too small.
     BufferTooSmall,
 }
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidLength => {
-                write!(f, "Invalid Base64 input length (must be divisible by 4)")
-            }
-            Self::InvalidCharacter => write!(f, "Invalid character found in Base64 input"),
-            Self::BufferTooSmall => write!(f, "Destination buffer is too small"),
-        }
+        f.write_str(match self {
+            Self::InvalidLength => "invalid Base64 input length",
+            Self::InvalidCharacter => "invalid character in Base64 input",
+            Self::BufferTooSmall => "destination buffer is too small",
+        })
     }
 }
 

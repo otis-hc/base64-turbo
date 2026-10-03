@@ -1,22 +1,13 @@
-//! Throughput benchmarks comparing `base64-turbo` against the `base64`, `base64-simd`
-//! and `base64-ng` crates, and against the Turbo-Base64 C library when a checkout of it
-//! is present (see `benches/tb64-sys/README.md`).
+//! Throughput of `base64-turbo` against `base64`, `base64-simd`, `base64-ng`, and the
+//! Turbo-Base64 C library when a checkout is present (see `benches/tb64-sys/README.md`).
 //!
-//! Every candidate is driven through its fastest zero-allocation slice API, writing into
-//! a pre-sized buffer that is reused across iterations, so the numbers reflect codec work
-//! rather than allocator behaviour.
+//! Every candidate uses its zero-allocation slice API on buffers reused across
+//! iterations. Every buffer carries `tb64_sys::SLACK` trailing bytes, since tb64's
+//! kernels may touch past the end; all candidates get the same buffers so cache
+//! footprints match.
 //!
-//! Two rules keep the C competitor on equal footing:
-//!
-//! * every buffer carries `tb64_sys::SLACK` trailing bytes and every candidate is handed
-//!   an exact-length slice of it. tb64's vector kernels may touch past the end of a
-//!   buffer — upstream's own driver never runs them against an exactly sized one — so
-//!   without the slack tb64 would be unsound here, and giving the slack to tb64 alone
-//!   would change its cache footprint relative to everyone else;
-//!
-//! Because linking the C library moves every symbol in the binary, comparisons are only
-//! meaningful within one build: keep the tb64 checkout in place for every run you compare,
-//! and select candidates with `BENCH_TARGET`, not by rebuilding without it.
+//! Linking tb64 moves every symbol in the binary, so compare runs from one build and
+//! select candidates with `BENCH_TARGET` rather than by rebuilding.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -35,7 +26,6 @@ use std::time::Duration;
 
 use base64_turbo::STANDARD as TURBO_ENGINE;
 
-// Competitors: the standard `base64` crate, `base64-simd`, and `base64-ng`.
 use base64::{
     Engine as _,
     engine::{GeneralPurposeConfig, Simd},
@@ -44,15 +34,13 @@ use base64_ng::STANDARD as NG_ENGINE;
 use base64_simd::{AsOut, STANDARD as SIMD_ENGINE};
 use tb64_sys as tb64;
 
-/// Allocates `len` usable bytes plus the trailing slack every candidate is given.
+/// `len` usable bytes plus the trailing slack.
 fn slack_buf(len: usize) -> Vec<u8> {
     vec![0u8; len + tb64::SLACK]
 }
 
-/// Helper to check if a specific engine should be benchmarked based on ENV vars.
-/// Usage: `BENCH_TARGET=turbo cargo bench` or `BENCH_TARGET=all cargo bench`
-/// Targets: `turbo`, `std`, `simd`, `ng`, `tb64`, and the control `memcpy`
-/// (byte-copy roofline), which is not a codec.
+/// Whether `BENCH_TARGET` (comma-separated, default `turbo`) selects `target_name`.
+/// Targets: `turbo`, `std`, `simd`, `ng`, `tb64`, `memcpy` (roofline control), `all`.
 fn should_run(target_name: &str) -> bool {
     let var = env::var("BENCH_TARGET").unwrap_or_else(|_| "turbo".to_string());
     let targets: Vec<String> = var.split(',').map(|s| s.trim().to_lowercase()).collect();
@@ -62,8 +50,8 @@ fn should_run(target_name: &str) -> bool {
     targets.contains(&target_name.to_lowercase())
 }
 
-/// Runs every candidate once through the benchmarked API and checks it against the
-/// reference encoding, so a benchmark can never time an error path or a short write.
+/// Checks every candidate once through the benchmarked API, so no benchmark times an
+/// error path or a short write.
 fn verify_candidates(
     std_engine: &Simd,
     input: &[u8],
@@ -121,11 +109,9 @@ fn verify_candidates(
 }
 
 fn bench_comparison(c: &mut Criterion) {
-    // Runtime-detects AVX2/NEON once; matches STANDARD's alphabet/padding.
     let std_engine = Simd::standard(GeneralPurposeConfig::new());
 
-    // tb64 dispatches through globals that stay at the scalar fallback until this runs.
-    // Once, outside every timed loop.
+    // tb64 dispatches through globals that stay scalar until this runs.
     if tb64::AVAILABLE {
         tb64::init();
         println!("tb64: linked, simd set = {}", tb64::isa());
@@ -135,7 +121,6 @@ fn bench_comparison(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("Base64_Performances");
 
-    // Logarithmic scaling to view 32 B and 10 MB on the same axis.
     group.plot_config(PlotConfiguration::default().summary_scale(AxisScale::Logarithmic));
     group.warm_up_time(Duration::from_secs(5));
     group.noise_threshold(0.05);
@@ -153,9 +138,7 @@ fn bench_comparison(c: &mut Criterion) {
     ];
 
     for size in &sizes {
-        // Source buffers carry the same trailing slack as the destinations, so a candidate
-        // that reads past the end of its input stays in bounds. Every candidate is handed
-        // the exact-length slice, so nobody sees a longer input than anybody else.
+        // Inputs carry the slack too, but every candidate gets the exact-length slice.
         let mut input_store = slack_buf(*size);
         rand::rng().fill(&mut input_store[..*size]);
         let input = &input_store[..*size];
@@ -165,13 +148,9 @@ fn bench_comparison(c: &mut Criterion) {
         encoded_store[..encoded_str.len()].copy_from_slice(encoded_str.as_bytes());
         let encoded = &encoded_store[..encoded_str.len()];
 
-        // Shared destination buffers, allocated once per size and reused by every
-        // candidate so no engine pays for a `Vec`/`String` inside the timed loop.
         let mut encode_buf = slack_buf(TURBO_ENGINE.encoded_len(*size));
         let mut decode_buf = slack_buf(TURBO_ENGINE.decoded_len_estimate(encoded.len()));
 
-        // Guard against timing a silently failing call: every candidate must reproduce the
-        // reference result through the exact API and buffers the benchmark uses.
         verify_candidates(
             &std_engine,
             input,
@@ -180,16 +159,8 @@ fn bench_comparison(c: &mut Criterion) {
             &mut decode_buf,
         );
 
-        // Per-size measurement knobs. A single setting cannot serve both a 22 ns and a
-        // ~1 ms iteration, so each tier gets what it actually needs:
-        //
-        // * tiny/small — dominated by timer resolution and code alignment, so take many
-        //   samples and let Criterion's linear regression average the per-call overhead out;
-        // * mid — still cheap enough for linear sampling, fewer samples suffice;
-        // * large — bandwidth bound and thermally sensitive. Linear sampling would ramp the
-        //   iteration count quadratically and spend most of the budget on the longest
-        //   samples, so use flat sampling: equal iterations per sample, evenly spread over
-        //   the measurement window.
+        // Small sizes need many linear samples to average out timer resolution; large
+        // ones are bandwidth bound, where flat sampling spreads the budget evenly.
         let (samples, measurement_secs, mode) = match *size {
             0..=4096 => (300, 8, SamplingMode::Linear),
             4097..=524_288 => (200, 10, SamplingMode::Linear),
@@ -199,11 +170,8 @@ fn bench_comparison(c: &mut Criterion) {
         group.measurement_time(Duration::from_secs(measurement_secs));
         group.sampling_mode(mode);
 
-        // Encode.
         group.throughput(Throughput::Bytes(*size as u64));
 
-        // Roofline reference: a plain byte copy of the same input, so every encode number
-        // can be read against the cost of just moving the bytes.
         if should_run("memcpy") {
             group.bench_with_input(BenchmarkId::new("Encode/Memcpy", size), &input, |b, d| {
                 b.iter(|| {
@@ -219,8 +187,6 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // Turbo-Base64 (C). `_tb64e` is the entry point upstream documents as fastest,
-        // skipping the wrapper call and its dispatch check.
         if tb64::AVAILABLE && should_run("tb64") {
             group.bench_with_input(BenchmarkId::new("Encode/Tb64", size), &input, |b, d| {
                 // SAFETY: `encode_buf` carries `tb64::SLACK` trailing bytes.
@@ -228,14 +194,12 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // base64 (std)
         if should_run("std") || should_run("base64") {
             group.bench_with_input(BenchmarkId::new("Encode/Std", size), &input, |b, d| {
                 b.iter(|| std_engine.encode_slice(black_box(d), black_box(&mut encode_buf)));
             });
         }
 
-        // base64-simd
         if should_run("simd") {
             group.bench_with_input(BenchmarkId::new("Encode/Simd", size), &input, |b, d| {
                 b.iter(|| {
@@ -246,20 +210,15 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // base64-ng
         if should_run("ng") {
             group.bench_with_input(BenchmarkId::new("Encode/Ng", size), &input, |b, d| {
                 b.iter(|| NG_ENGINE.encode_slice(black_box(d), black_box(&mut encode_buf)));
             });
         }
 
-        // Decode.
-
-        // Throughput is measured against the encoded (input) text size.
+        // Decode throughput counts encoded characters.
         group.throughput(Throughput::Bytes(encoded.len() as u64));
 
-        // Same reference for the decode side: `encode_buf` is exactly the encoded length,
-        // so this moves the same byte count the decoders read.
         if should_run("memcpy") {
             group.bench_with_input(BenchmarkId::new("Decode/Memcpy", size), &encoded, |b, s| {
                 b.iter(|| {
@@ -275,7 +234,6 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // Turbo-Base64 (C); see the encode side.
         if tb64::AVAILABLE && should_run("tb64") {
             group.bench_with_input(BenchmarkId::new("Decode/Tb64", size), &encoded, |b, s| {
                 // SAFETY: `decode_buf` carries `tb64::SLACK` trailing bytes.
@@ -283,14 +241,12 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // base64 (std)
         if should_run("std") || should_run("base64") {
             group.bench_with_input(BenchmarkId::new("Decode/Std", size), &encoded, |b, s| {
                 b.iter(|| std_engine.decode_slice(black_box(s), black_box(&mut decode_buf)));
             });
         }
 
-        // base64-simd
         if should_run("simd") {
             group.bench_with_input(BenchmarkId::new("Decode/Simd", size), &encoded, |b, s| {
                 b.iter(|| {
@@ -301,7 +257,6 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        // base64-ng
         if should_run("ng") {
             group.bench_with_input(BenchmarkId::new("Decode/Ng", size), &encoded, |b, s| {
                 b.iter(|| NG_ENGINE.decode_slice(black_box(s), black_box(&mut decode_buf)));
