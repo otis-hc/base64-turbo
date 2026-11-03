@@ -1,19 +1,15 @@
 [package]
 name = "base64-turbo"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
-license = "0BSD"
-description = "A Base64 engine that peaks past 100 GiB/s, formally verified (Kani/MIRI/MSan)."
-repository = "https://tee-git.com/hacer-bark/base64-turbo"
+license = "0BSD OR Apache-2.0"
+description = "A Base64 engine that peaks past 100 GiB/s, with Kani-proven SIMD memory accesses"
 documentation = "https://docs.rs/base64-turbo"
-keywords = ["base64", "simd", "avx512-vbmi", "neon", "encoding"]
+keywords = ["base64", "simd", "avx512-vbmi", "avx2", "encoding"]
 categories = ["encoding", "hardware-support", "no-std", "web-programming"]
-# The whole bench harness stays out of the published package: it needs the
-# `tb64-sys` path dev-dependency, which cargo strips on publish, so a shipped
-# `benches/encoding_bench.rs` could not compile for anyone who downloaded it.
-exclude = ["benches/"]
+include = ["/src", "/LICENSE-*", "/README.md"]
 
 # `benches/tb64-sys` is a dev-only member so it shares this target dir and lock file.
 # `fuzz` stays outside, as cargo-fuzz expects.
@@ -26,15 +22,13 @@ default = ["std"]
 std = []
 unstable = []
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "x86"))'.dependencies]
-cpufeatures = "0.3"
-
 [dev-dependencies]
 rand = "0.10"
 criterion = { version = "0.8", features = ["html_reports"] }
 base64 = "0.23"
 base64-simd = "0.8"
 base64-ng = { version = "2", features = ["simd"] }
+encodify = "1"
 # Turbo-Base64 (C) competitor. Compiles to stubs unless a checkout is present;
 # see benches/tb64-sys/README.md.
 tb64-sys = { path = "benches/tb64-sys" }
@@ -46,7 +40,8 @@ unused = { level = "deny", priority = -1 }
 missing_docs = "deny"
 missing_debug_implementations = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unsafe_code = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -61,6 +56,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 exit = "deny"
 redundant_pub_crate = "allow"
+cargo_common_metadata = "allow"
 
 [lints.rustdoc]
 all = { level = "deny", priority = -1 }

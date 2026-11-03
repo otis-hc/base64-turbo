@@ -1,15 +1,18 @@
 //! Shared helpers for the per-kernel test suites. Each suite passes in its own
 //! kernel; the inputs, oracle and checks are common.
 //!
-//! Which helpers are live depends on the target and on Miri.
+//! Which helpers are live depends on the target.
 #![allow(dead_code)]
 #![allow(clippy::trivially_copy_pass_by_ref)]
 
 use crate::{Alphabet, Config, Error};
 use base64::Engine as _;
 
-pub(crate) type EncodeFn = unsafe fn(&Config, &[u8], &mut [u8]);
-pub(crate) type DecodeFn = unsafe fn(&Config, &[u8], &mut [u8]) -> Result<usize, Error>;
+/// A kernel with its token bound: `|config, input, dst| kernel(token, config, input, dst)`.
+pub(crate) trait EncodeFn: Fn(&Config, &[u8], &mut [u8]) {}
+impl<F: Fn(&Config, &[u8], &mut [u8])> EncodeFn for F {}
+pub(crate) trait DecodeFn: Fn(&Config, &[u8], &mut [u8]) -> Result<usize, Error> {}
+impl<F: Fn(&Config, &[u8], &mut [u8]) -> Result<usize, Error>> DecodeFn for F {}
 
 const fn config(alphabet: &'static Alphabet, padding: bool) -> Config {
     Config { alphabet, padding }
@@ -31,8 +34,7 @@ static BCRYPT_ALPHABET: Alphabet =
 pub(crate) const BCRYPT: Config = config(&BCRYPT_ALPHABET, true);
 pub(crate) const BCRYPT_NO_PAD: Config = config(&BCRYPT_ALPHABET, false);
 
-/// Seeded xorshift, not `rand`: a failing length reproduces exactly, and Miri
-/// stays deterministic.
+/// Seeded xorshift, not `rand`: a failing length reproduces exactly.
 pub(crate) fn bytes(len: usize) -> Vec<u8> {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     (0..len)
@@ -55,21 +57,21 @@ pub(crate) fn oracle_encode(config: &Config, input: &[u8]) -> String {
 }
 
 /// Encodes `len` bytes into an exactly sized buffer and compares with the oracle.
-pub(crate) fn check_encode(config: &Config, encode: EncodeFn, len: usize) {
+pub(crate) fn check_encode(config: &Config, encode: impl EncodeFn, len: usize) {
     let input = bytes(len);
     let expected = oracle_encode(config, &input);
     let mut dst = vec![0u8; expected.len()];
-    unsafe { encode(config, &input, &mut dst) };
+    encode(config, &input, &mut dst);
     assert_eq!(dst, expected.as_bytes(), "encode, len {len}, {config:?}");
 }
 
 /// Decodes the oracle's encoding of `len` bytes into a `decoded_len_estimate`
 /// buffer, the capacity the public API guarantees.
-pub(crate) fn check_decode(config: &Config, decode: DecodeFn, len: usize) {
+pub(crate) fn check_decode(config: &Config, decode: impl DecodeFn, len: usize) {
     let input = bytes(len);
     let encoded = oracle_encode(config, &input);
     let mut dst = vec![0u8; encoded.len().div_ceil(4) * 3];
-    let result = unsafe { decode(config, encoded.as_bytes(), &mut dst) };
+    let result = decode(config, encoded.as_bytes(), &mut dst);
     assert!(
         result.is_ok(),
         "{result:?} on valid input, len {len}, {config:?}"
@@ -80,11 +82,11 @@ pub(crate) fn check_decode(config: &Config, decode: DecodeFn, len: usize) {
 
 /// As [`check_decode`], into a buffer of exactly the decoded length. For
 /// kernels whose stores never overhang the output.
-pub(crate) fn check_decode_exact(config: &Config, decode: DecodeFn, len: usize) {
+pub(crate) fn check_decode_exact(config: &Config, decode: impl DecodeFn, len: usize) {
     let input = bytes(len);
     let encoded = oracle_encode(config, &input);
     let mut dst = vec![0u8; len];
-    let result = unsafe { decode(config, encoded.as_bytes(), &mut dst) };
+    let result = decode(config, encoded.as_bytes(), &mut dst);
     assert!(
         result.is_ok(),
         "{result:?} on valid input, len {len}, {config:?}"
@@ -98,7 +100,7 @@ pub(crate) fn check_decode_exact(config: &Config, decode: DecodeFn, len: usize) 
 /// `len` bytes; every one must be rejected.
 pub(crate) fn check_rejects_invalid(
     config: &Config,
-    decode: DecodeFn,
+    decode: impl DecodeFn,
     len: usize,
     positions: &[usize],
 ) {
@@ -111,22 +113,10 @@ pub(crate) fn check_rejects_invalid(
             let mut input = valid.clone();
             input[pos] = bad;
             assert_eq!(
-                unsafe { decode(config, &input, &mut dst) },
+                decode(config, &input, &mut dst),
                 Err(Error::InvalidCharacter),
                 "byte {bad:#04x} at {pos} accepted, {config:?}"
             );
         }
     }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn has_avx512_vbmi() -> bool {
-    std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vbmi")
 }

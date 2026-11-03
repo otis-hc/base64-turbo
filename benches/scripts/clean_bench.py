@@ -1,68 +1,49 @@
 #!/usr/bin/env python3
-import sys
-import re
+"""Strip raw `cargo bench` output down to each benchmark's name, time and throughput.
 
-def clean_benchmark_output(text):
-    lines = text.splitlines()
-    cleaned = []
-    current_bench = None
+Usage: cargo bench | benches/scripts/clean_bench.py > benches/results/<machine>-latest.txt
+"""
+import re
+import sys
+
+NAME_RE = re.compile(r"([A-Za-z0-9_]+_Performances/[^\s:]+)")
+TIME_RE = re.compile(r"time:\s*\[.*?\]")
+THRPT_RE = re.compile(r"thrpt:\s*\[.*?\]")
+
+
+def clean(text):
+    out = []
+    current = None
+    # A "change:" block holds deltas against the previous run, not measurements.
     in_change = False
 
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
+    for line in map(str.strip, text.splitlines()):
+        if not line:
             continue
 
-        # Extract benchmark name (works for both "Benchmarking ..." and raw paths)
-        name_match = re.search(r'([A-Za-z0-9_]+_Performances/[^\s:]+)', stripped)
-        if name_match:
-            bench_name = name_match.group(1)
-            if bench_name != current_bench:
-                if cleaned:
-                    cleaned.append("")
-                cleaned.append(f"Benchmarking {bench_name}")
-                current_bench = bench_name
-                in_change = False
+        name = NAME_RE.search(line)
+        if name and name.group(1) != current:
+            current = name.group(1)
+            if out:
+                out.append("")
+            out.append(f"Benchmarking {current}")
+            in_change = False
 
-        # A "change:" block reports relative deltas vs. the previous run, not
-        # absolute measurements - skip its time/thrpt lines so they don't get
-        # mistaken for a second measurement of the same benchmark.
-        if stripped == 'change:':
+        if line == "change:":
             in_change = True
-            continue
         if in_change:
             continue
 
-        # Extract time line
-        if 'time:' in stripped:
-            time_match = re.search(r'time:\s*\[.*?\]', stripped)
-            if time_match:
-                cleaned.append(f"  {time_match.group(0)}")
+        for pattern in (TIME_RE, THRPT_RE):
+            m = pattern.search(line)
+            if m:
+                out.append(f"  {m.group(0)}")
 
-        # Extract thrpt line
-        if 'thrpt:' in stripped:
-            thrpt_match = re.search(r'thrpt:\s*\[.*?\]', stripped)
-            if thrpt_match:
-                cleaned.append(f"  {thrpt_match.group(0)}")
-
-    return "\n".join(cleaned)
+    return "\n".join(out)
 
 
 if __name__ == "__main__":
-    print("Benchmark Output Cleaner")
-    print("Paste your messy benchmark text below (Ctrl+D / Ctrl+Z+Enter to finish):")
-    print("-" * 70)
-
-    messy_text = sys.stdin.read()
-
-    if not messy_text.strip():
-        print("No input received.")
-        sys.exit(1)
-
-    result = clean_benchmark_output(messy_text)
-
-    print("\n" + "=" * 70)
-    print("CLEANED OUTPUT (ready to copy)")
-    print("=" * 70)
-    print(result)
-    print("=" * 70)
+    text = sys.stdin.read()
+    if not text.strip():
+        sys.exit("No input on stdin.")
+    print(clean(text))

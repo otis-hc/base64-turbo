@@ -1,11 +1,8 @@
 //! # Base64 Turbo
 //!
-//! [![Crates.io](https://img.shields.io/crates/v/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
-//! [![License](https://img.shields.io/crates/l/base64-turbo.svg)](https://crates.io/crates/base64-turbo)
-//!
-//! A Base64 codec that peaks past 100 GiB/s, with its `unsafe` SIMD checked by
-//! the [Kani](https://github.com/model-checking/kani) model checker and
-//! [MIRI](https://github.com/rust-lang/miri), plus `MemorySanitizer` and fuzzing.
+//! A Base64 codec that peaks past 100 GiB/s, with every vector load and store of
+//! its SIMD kernels proven by the [Kani](https://github.com/model-checking/kani)
+//! model checker.
 //!
 //! The best kernel is picked per call: **AVX-512 VBMI** or **AVX2** on x86 via
 //! runtime detection, **NEON** on `aarch64`, and a table-driven scalar kernel in
@@ -72,41 +69,36 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | Yes | `String`/`Vec` APIs. The slice APIs and every SIMD kernel work without it. |
-//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …). The `*_scalar` ones are safe. |
+//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled per architecture; each returns `None` where the CPU lacks it. |
 //!
 //! ## Selecting a Backend
 //!
-//! Every kernel the target supports is compiled in by default. To narrow that,
-//! pass one `--cfg` in `RUSTFLAGS`:
+//! By default every kernel the target architecture has is compiled in, and the
+//! best one this CPU supports is picked at runtime (CPUID, read once, on x86;
+//! NEON is baseline on `aarch64`). Target features enabled at compile time are
+//! used without detection:
 //!
 //! ```text
-//! RUSTFLAGS='--cfg base64_turbo_backend="soft"' cargo build
+//! RUSTFLAGS='-C target-cpu=native' cargo build
+//! RUSTFLAGS='-C target-feature=+avx512f,+avx512bw,+avx512vbmi' cargo build
 //! ```
 //!
-//! | Value | Effect |
-//! |-------|--------|
-//! | *(unset)* | Every kernel the target can run, chosen at run time. |
-//! | **`soft`** | Scalar only; the crate is `#![forbid(unsafe_code)]`. |
-//! | **`avx2`** | AVX2 only. |
-//! | **`avx512`** | AVX-512 VBMI only; CPUs without VBMI fall back to scalar, not AVX2. |
-//! | **`neon`** | NEON only (the `aarch64` default). |
-//!
-//! A value the target cannot run leaves the build scalar. Being a `--cfg`, it
-//! applies to the whole dependency graph: set it for a final binary, not from a
-//! library.
+//! The kernels themselves are safe code: a kernel is entered only with a
+//! token that exists where its CPU features are enabled or detected, and every
+//! vector load and store moves a whole array of exactly its width. On targets
+//! without SIMD kernels the crate is `#![forbid(unsafe_code)]`.
 //!
 //! ## Safety & Verification
 //!
-//! See the [README](https://tee-git.com/hacer-bark/base64-turbo#safety--verification)
-//! for exactly what Kani, MIRI, `MemorySanitizer` and fuzzing cover, and what
-//! they do not.
+//! The [README](https://crates.io/crates/base64-turbo) lists exactly what the
+//! Kani proofs, tests and fuzzing cover, and what they don't.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
-#![doc(issue_tracker_base_url = "https://tee-git.com/hacer-bark/base64-turbo/issues/")]
-#![cfg_attr(not(unsafe_simd), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+    forbid(unsafe_code)
+)]
 #![forbid(elided_lifetimes_in_paths)]
-// SIMD pointer casts only feed the unaligned `loadu`/`storeu` intrinsics.
-#![allow(clippy::cast_ptr_alignment)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 #[cfg(all(doctest, feature = "std"))]
@@ -118,10 +110,9 @@ mod engine;
 mod error;
 mod scalar;
 
-#[cfg(x86_simd)]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod cpu;
-
-#[cfg(unsafe_simd)]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd;
 
 pub use alphabet::Alphabet;

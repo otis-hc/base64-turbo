@@ -8,7 +8,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.6.0
+
+### Changed (breaking)
+
+* **License is now `0BSD OR Apache-2.0`**, replacing `0BSD` alone. The texts
+  ship as `LICENSE-0BSD` and `LICENSE-APACHE`; 0BSD users are unaffected.
+* `Error` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
+* The `base64_turbo_backend` `--cfg` and `build.rs` are gone. Every kernel the
+  target architecture has is compiled in and chosen at runtime; target
+  features enabled at compile time (`-C target-cpu=native`,
+  `-C target-feature=+avx2`, …) select their tier without detection. The
+  scalar-only `forbid(unsafe_code)` build now applies to targets without SIMD
+  kernels.
+* The `unstable` raw kernels (`encode_avx2`, `decode_avx2`,
+  `encode_avx512_vbmi`, `decode_avx512_vbmi`, `encode_neon`, `decode_neon`)
+  are safe. They are compiled only for the architectures that have the
+  instructions (x86 / x86-64 for AVX2 and AVX-512 VBMI, `aarch64` for NEON),
+  return `None` where the CPU lacks them, and panic on an undersized `dst`
+  instead of requiring it as a safety precondition.
+
+### Removed
+
+* Miri and MemorySanitizer runs, and every Miri-only path: the VBMI permute
+  shims, the lowered streaming floors and the Miri test suites. With every
+  memory access either bounds-checked safe code or a Kani-proven move, they no
+  longer check anything the compiler and the proofs don't.
+* The Kani kernel proofs: the index proofs, the whole-kernel `matches_ref` and
+  round-trip harnesses, the `refcodec` oracle, and the AVX2/VBMI arithmetic
+  intrinsic models and their hardware-equivalence tests. They needed far more
+  memory and time than the guarantee they add over safe indexing, tests and
+  fuzzing.
+* The `cpufeatures` dependency: x86 features are read with CPUID directly
+  (Intel SDM Vol. 2A; XCR0 per Vol. 1 §13.3, §15.2), once, and cached. The
+  crate has no runtime dependencies.
+
+### Internal
+
+* Kani now proves each vector load and store in `simd::x86` and `simd::arm`
+  directly: for any contents and any masked slice length, it touches exactly
+  its array or slice and moves the bytes it claims, and a streaming store is
+  aligned or falls back to a plain one. The masked, streaming and `sfence`
+  intrinsics are modeled from the Intel Intrinsics Guide, and
+  `models_match_hardware` checks the models against the CPU. The suite runs in
+  a few minutes (`cargo kani -Z stubbing --lib`).
+* Kernel test suites live in `tests.rs` beside each kernel, replacing
+  `verify.rs`.
+* The SIMD kernels are safe code. A kernel is entered only with a tier token
+  that exists where its features are enabled or detected (`cpu::kernel!` holds
+  the one `unsafe` call), and every vector load and store goes through
+  `simd::x86` / `simd::arm`, which move whole arrays of exactly the vector
+  width (masked AVX-512 accesses take a slice and mask to its length).
+  Kernels index their buffers instead of walking raw pointers, so an
+  out-of-range access panics rather than corrupting memory. `unsafe_code` is
+  denied crate-wide, with a commented `allow` at each remaining site.
+* Streaming stores check their destination's alignment and fall back to a
+  plain store, so a missed alignment peel can no longer fault.
+* Streaming stores take an `NtFence`, which runs `sfence` on drop, so pending
+  non-temporal stores are fenced on every exit, unwinding included.
+* The encoders' output becomes a `String` through `String::from_utf8` instead
+  of `from_utf8_unchecked`: a kernel bug can no longer turn into UB.
+* The benches compare against [`encodify`](https://crates.io/crates/encodify)
+  (its strict `base64::STANDARD` engine), selected with `BENCH_TARGET=encodify`.
+* `c8a.large` bench results and README tables re-measured with every
+  candidate, `encodify` and `base64-ng` 2.1 included.
 
 ### Performance
 
@@ -36,20 +99,32 @@ compatible.
   non-alphabet byte at each tier edge. The AVX2 hardware tests now skip
   instead of crashing on CPUs without AVX2, and the non-temporal test reaches
   the tier at this machine's actual threshold.
-* CI runs Miri with strict provenance, symbolic alignment and recursive
-  validation, and MSan with origin tracking plus debug assertions and overflow
-  checks.
-* Comments trimmed throughout; README restructured.
-* The NEON and AVX2 Miri error-detection tests used inputs of invalid length
-  (69, 21, 37), so they passed on `InvalidLength` even if the planted bad byte
-  went undetected. They now use valid lengths, and the AVX2 cases sit in the
-  tiers their labels name. The AVX2 hardware rejection sweep now also probes
-  the single tier.
+* Comments trimmed throughout; README restructured and rewritten.
+* The GitHub Actions badges, the issue-tracker URL, the `repository` field and
+  every link to the old GitHub repository are gone from the manifest, README
+  and crate docs. The README badges now show docs.rs, MSRV and license.
+* The README no longer quotes a fuzz execution count; it was measured on the
+  previous fuzz target.
+* The README counts CPU feature detection (`src/cpu/`) among the `unsafe`
+  sites, and `Error::InvalidLength`'s docs cover pad-indifferent engines.
+* The AVX2 hardware rejection sweep now also probes the single tier.
 * The fuzz target covers `STANDARD_PAD_INDIFFERENT` and
   `URL_SAFE_PAD_INDIFFERENT`, decoding both the padded and unpadded forms
   through the safe API and every raw kernel.
 * `direct_arithmetic_kernels_preserve_custom_alphabets` no longer calls the
   `std`-only `Engine::encode`, so it builds with `unstable` but without `std`.
+* Integration tests are now `tests/builtin_engines.rs` and
+  `tests/custom_alphabet.rs`. The built-in suite runs one reference sweep over
+  all four engines instead of several overlapping ones, and checks every
+  available raw kernel, padded and pad-indifferent, in one loop.
+* The fuzz target drives every raw kernel through one function, replacing a
+  macro plus a hand-copied scalar block. Its undersized-buffer decode check
+  now requires `BufferTooSmall` exactly, the only error that can occur there.
+* `benches/scripts/clean_bench.py` is a plain stdin-to-stdout filter.
+  `BENCH_TARGET` no longer accepts the undocumented `base64` alias for `std`.
+* `tb64-sys` drops its unused `encoded_len`.
+* The AVX2 decode-packing constants moved into `src/simd/avx2.rs`, their only
+  user.
 
 ## 0.5.0
 

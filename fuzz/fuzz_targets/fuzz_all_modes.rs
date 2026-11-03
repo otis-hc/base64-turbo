@@ -1,197 +1,158 @@
 #![no_main]
+
+use base64::Engine as _;
+use base64::engine::GeneralPurpose;
+use base64::engine::general_purpose as reference;
+use base64_turbo::{Engine, Error};
 use libfuzzer_sys::fuzz_target;
 
-use base64::engine::general_purpose::{
-    STANDARD as REF_STD, STANDARD_NO_PAD as REF_STD_NP, STANDARD_PAD_INDIFFERENT as REF_STD_PI,
-    URL_SAFE as REF_URL, URL_SAFE_NO_PAD as REF_URL_NP, URL_SAFE_PAD_INDIFFERENT as REF_URL_PI,
-};
-use base64::Engine as _;
+/// Each turbo engine next to its `base64` counterpart; the first input byte picks one.
+static ENGINES: [(Engine, GeneralPurpose, bool); 6] = [
+    (base64_turbo::STANDARD, reference::STANDARD, false),
+    (
+        base64_turbo::STANDARD_NO_PAD,
+        reference::STANDARD_NO_PAD,
+        false,
+    ),
+    (base64_turbo::URL_SAFE, reference::URL_SAFE, false),
+    (
+        base64_turbo::URL_SAFE_NO_PAD,
+        reference::URL_SAFE_NO_PAD,
+        false,
+    ),
+    (
+        base64_turbo::STANDARD_PAD_INDIFFERENT,
+        reference::STANDARD_PAD_INDIFFERENT,
+        true,
+    ),
+    (
+        base64_turbo::URL_SAFE_PAD_INDIFFERENT,
+        reference::URL_SAFE_PAD_INDIFFERENT,
+        true,
+    ),
+];
 
-use base64_turbo::{
-    Engine, Error,
-    STANDARD as TURBO_STD, STANDARD_NO_PAD as TURBO_STD_NP,
-    STANDARD_PAD_INDIFFERENT as TURBO_STD_PI, URL_SAFE as TURBO_URL,
-    URL_SAFE_NO_PAD as TURBO_URL_NP, URL_SAFE_PAD_INDIFFERENT as TURBO_URL_PI,
-};
+type RawEncode = fn(&Engine, &[u8], &mut [u8]) -> Option<()>;
+type RawDecode = fn(&Engine, &[u8], &mut [u8]) -> Option<Result<usize, Error>>;
 
-/// True when the host implements every subset the VBMI kernel issues. All three
-/// are required: `vpermb`/`vpermi2b`/`vpmultishiftqb` are VBMI, the masked
-/// `vmovdqu8` tiers are BW, and the 512-bit registers are F.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn has_avx512_vbmi() -> bool {
-    std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512bw")
-        && std::is_x86_feature_detected!("avx512vbmi")
+/// Every raw kernel of this architecture; each returns `None` where the
+/// CPU cannot run it.
+const KERNELS: &[(&str, RawEncode, RawDecode)] = &[
+    (
+        "scalar",
+        |e, i, d| {
+            e.encode_scalar(i, d);
+            Some(())
+        },
+        |e, i, d| Some(e.decode_scalar(i, d)),
+    ),
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    ("avx2", Engine::encode_avx2, Engine::decode_avx2),
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    (
+        "avx512-vbmi",
+        Engine::encode_avx512_vbmi,
+        Engine::decode_avx512_vbmi,
+    ),
+    #[cfg(target_arch = "aarch64")]
+    ("neon", Engine::encode_neon, Engine::decode_neon),
+];
+
+struct Case<'a> {
+    engine: Engine,
+    payload: &'a [u8],
+    encoded: &'a [u8],
+    /// Set only for pad-indifferent engines.
+    unpadded: Option<&'a [u8]>,
 }
 
 fuzz_target!(|data: &[u8]| {
-    if data.is_empty() {
+    let Some((&selector, payload)) = data.split_first() else {
         return;
-    }
+    };
+    let (engine, reference, pad_indifferent) = &ENGINES[usize::from(selector) % ENGINES.len()];
 
-    // Select one of the six configurations based on the first byte
-    let config_idx = (data[0] % 6) as usize;
-    let turbo_engines: [&Engine; 6] = [
-        &TURBO_STD, &TURBO_STD_NP, &TURBO_URL, &TURBO_URL_NP, &TURBO_STD_PI, &TURBO_URL_PI,
-    ];
-    let ref_engines: [&base64::engine::GeneralPurpose; 6] = [
-        &REF_STD, &REF_STD_NP, &REF_URL, &REF_URL_NP, &REF_STD_PI, &REF_URL_PI,
-    ];
+    let encoded = engine.encode(payload);
+    assert_eq!(encoded, reference.encode(payload));
+    assert_eq!(engine.decode(&encoded).unwrap(), payload);
 
-    let engine = turbo_engines[config_idx];
-    let ref_engine = ref_engines[config_idx];
-    let pad_indifferent = config_idx >= 4;
-
-    let payload = &data[1..];
-
-    // 1. Safe allocating APIs (.encode / .decode)
-    let encoded_ref = ref_engine.encode(payload);
-    let encoded_turbo = engine.encode(payload);
-    assert_eq!(encoded_ref, encoded_turbo);
-
-    // Round-trip valid encoded data (tests allocating .decode on valid input)
-    let decoded = engine.decode(&encoded_turbo).unwrap();
-    assert_eq!(decoded.as_slice(), payload);
-
-    // Pad-indifferent engines encode padded but must also take the unpadded form.
-    // Arbitrary input is not compared with the reference: its `Indifferent`
-    // mode also accepts partial padding (`Zg=`), which turbo rejects.
-    let unpadded = encoded_turbo.trim_end_matches('=').as_bytes();
-    if pad_indifferent {
-        assert_eq!(ref_engine.decode(unpadded).unwrap(), payload);
+    // `base64`'s indifferent mode also takes partial padding (`Zg=`), which turbo
+    // rejects, so arbitrary input is never compared against it.
+    let unpadded = pad_indifferent.then(|| encoded.trim_end_matches('=').as_bytes());
+    if let Some(unpadded) = unpadded {
+        assert_eq!(reference.decode(unpadded).unwrap(), payload);
         assert_eq!(engine.decode(unpadded).unwrap(), payload);
     }
 
-    // 2. Slice APIs (.encode_slice / .decode_slice)
-    let enc_len = engine.encoded_len(payload.len());
-    let mut enc_buf = vec![0u8; enc_len.max(1)]; // at least 1 to avoid zero-length issues
+    check_slice_apis(engine, payload, encoded.as_bytes());
 
-    let written_enc = engine.encode_slice(payload, &mut enc_buf[..enc_len]).unwrap();
-    assert_eq!(written_enc, enc_len);
-    assert_eq!(&enc_buf[..written_enc], encoded_turbo.as_bytes());
-
-    // Insufficient buffer for encoding (must return error, no panic/UB)
-    if enc_len > 0 {
-        let mut small_enc = vec![0u8; enc_len - 1];
-        assert!(matches!(
-            engine.encode_slice(payload, &mut small_enc),
-            Err(Error::BufferTooSmall)
-        ));
-    }
-
-    // Use the encoded length for decode estimate (not payload len)
-    let dec_est = engine.decoded_len_estimate(written_enc);
-    let mut dec_buf = vec![0u8; dec_est.max(payload.len() + 16)]; // generously sized for robustness
-
-    // Decode valid data
-    let written_dec = engine.decode_slice(&enc_buf[..written_enc], &mut dec_buf).unwrap();
-    assert_eq!(&dec_buf[..written_dec], payload);
-
-    // Arbitrary/invalid data must return `Err`, never panic or corrupt memory.
-    let _ = engine.decode_slice(payload, &mut dec_buf);
-
-    // Insufficient buffer for decoding arbitrary input (must return error, no panic/UB)
-    if !payload.is_empty() {
-        let mut small_dec = vec![0u8; 1];
-        let res = engine.decode_slice(payload, &mut small_dec);
-        assert!(matches!(res, Err(Error::BufferTooSmall) | Err(Error::InvalidCharacter) | Err(Error::InvalidLength)));
-    }
-
-    // 3. Raw unsafe kernels (unstable feature)
-    //
-    //    Every buffer below is sized to *exactly* the capacity the kernel's
-    //    safety contract asks for — `encoded_len` to encode,
-    //    `decoded_len_estimate` to decode — and not a byte more. Slack here
-    //    would hide the one bug class this section exists to find: a kernel
-    //    whose overlapping or masked stores reach past the bound it documents.
-    //    With ASan on, an overrun of these allocations is a hard failure.
-    //
-    //    Both valid and arbitrary input go through the decoders. The kernels
-    //    fold validation into an accumulator they only test after their loops,
-    //    so they may write garbage for invalid input — but that garbage must
-    //    still land inside `decoded_len_estimate`, and the call must report
-    //    `Err` rather than panic.
-
-    let valid_encoded = &enc_buf[..written_enc];
-    let arbitrary_dec_est = engine.decoded_len_estimate(payload.len());
-
-    // Runs one kernel pair over: encode(payload), decode(valid), decode(arbitrary).
-    macro_rules! exercise_kernel {
-        ($name:literal, $encode:ident, $decode:ident) => {{
-            if enc_len > 0 {
-                let mut out_enc = vec![0u8; enc_len];
-                unsafe { engine.$encode(payload, &mut out_enc) };
-                assert_eq!(&out_enc[..], valid_encoded, concat!($name, ": encode mismatch"));
-            }
-
-            if !valid_encoded.is_empty() {
-                let mut out_dec = vec![0u8; dec_est];
-                let written = unsafe { engine.$decode(valid_encoded, &mut out_dec) }
-                    .expect(concat!($name, ": valid input failed to decode"));
-                assert_eq!(written, payload.len(), concat!($name, ": decoded length mismatch"));
-                assert_eq!(&out_dec[..written], payload, concat!($name, ": decode mismatch"));
-            }
-
-            if pad_indifferent && !unpadded.is_empty() {
-                let mut out_dec = vec![0u8; engine.decoded_len_estimate(unpadded.len())];
-                let written = unsafe { engine.$decode(unpadded, &mut out_dec) }
-                    .expect(concat!($name, ": unpadded input failed to decode"));
-                assert_eq!(&out_dec[..written], payload, concat!($name, ": unpadded decode mismatch"));
-            }
-
-            if !payload.is_empty() {
-                let mut out_dec = vec![0u8; arbitrary_dec_est];
-                // Arbitrary bytes: any result is acceptable, a panic or an
-                // out-of-bounds write is not.
-                let _ = unsafe { engine.$decode(payload, &mut out_dec) };
-            }
-        }};
-    }
-
-    // Scalar (always available).
-    // Safe, not unsafe — the scalar kernel forbids `unsafe` — but exercised
-    // through the same shape so the three kernels stay comparable.
-    if enc_len > 0 {
-        let mut out_enc = vec![0u8; enc_len];
-        engine.encode_scalar(payload, &mut out_enc);
-        assert_eq!(&out_enc[..], valid_encoded, "scalar: encode mismatch");
-    }
-
-    if !valid_encoded.is_empty() {
-        let mut out_dec = vec![0u8; dec_est];
-        let written = engine.decode_scalar(valid_encoded, &mut out_dec)
-            .expect("scalar: valid input failed to decode");
-        assert_eq!(written, payload.len(), "scalar: decoded length mismatch");
-        assert_eq!(&out_dec[..written], payload, "scalar: decode mismatch");
-    }
-
-    if pad_indifferent && !unpadded.is_empty() {
-        let mut out_dec = vec![0u8; engine.decoded_len_estimate(unpadded.len())];
-        let written = engine.decode_scalar(unpadded, &mut out_dec)
-            .expect("scalar: unpadded input failed to decode");
-        assert_eq!(&out_dec[..written], payload, "scalar: unpadded decode mismatch");
-    }
-
-    if !payload.is_empty() {
-        let mut out_dec = vec![0u8; arbitrary_dec_est];
-        let _ = engine.decode_scalar(payload, &mut out_dec);
-    }
-
-    // AVX2 (x86/x86_64 only).
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::is_x86_feature_detected!("avx2") {
-        exercise_kernel!("avx2", encode_avx2, decode_avx2);
-    }
-
-    // AVX-512-VBMI (x86/x86_64 only).
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if has_avx512_vbmi() {
-        exercise_kernel!("avx512-vbmi", encode_avx512_vbmi, decode_avx512_vbmi);
-    }
-
-    // NEON (aarch64 only).
-    #[cfg(target_arch = "aarch64")]
-    {
-        exercise_kernel!("neon", encode_neon, decode_neon);
+    let case = Case {
+        engine: *engine,
+        payload,
+        encoded: encoded.as_bytes(),
+        unpadded,
+    };
+    for &(name, encode, decode) in KERNELS {
+        check_kernel(&case, name, encode, decode);
     }
 });
+
+fn check_slice_apis(engine: &Engine, payload: &[u8], encoded: &[u8]) {
+    let mut out = vec![0u8; encoded.len()];
+    assert_eq!(engine.encode_slice(payload, &mut out), Ok(encoded.len()));
+    assert_eq!(out, encoded);
+
+    if !encoded.is_empty() {
+        assert_eq!(
+            engine.encode_slice(payload, &mut out[..encoded.len() - 1]),
+            Err(Error::BufferTooSmall)
+        );
+    }
+
+    let mut out = vec![0u8; engine.decoded_len_estimate(encoded.len())];
+    let written = engine.decode_slice(encoded, &mut out).unwrap();
+    assert_eq!(&out[..written], payload);
+
+    // Arbitrary bytes may decode or not, but must never panic.
+    let mut out = vec![0u8; engine.decoded_len_estimate(payload.len())];
+    let _ = engine.decode_slice(payload, &mut out);
+
+    // Any non-empty input needs at least 3 bytes of room, checked before decoding.
+    if !payload.is_empty() {
+        assert_eq!(
+            engine.decode_slice(payload, &mut [0u8; 1]),
+            Err(Error::BufferTooSmall)
+        );
+    }
+}
+
+/// Runs a raw kernel on buffers of exactly the capacity it documents, so a
+/// store past it panics. Invalid input may leave garbage in the buffer, but
+/// must still return.
+fn check_kernel(case: &Case<'_>, name: &str, encode: RawEncode, decode: RawDecode) {
+    let engine = &case.engine;
+
+    if !case.payload.is_empty() {
+        let mut out = vec![0u8; case.encoded.len()];
+        if encode(engine, case.payload, &mut out).is_none() {
+            return;
+        }
+        assert_eq!(out, case.encoded, "{name}: encode");
+    }
+
+    for input in [Some(case.encoded), case.unpadded].into_iter().flatten() {
+        if input.is_empty() {
+            continue;
+        }
+        let mut out = vec![0u8; engine.decoded_len_estimate(input.len())];
+        let written = decode(engine, input, &mut out)
+            .unwrap_or_else(|| panic!("{name}: unavailable after encoding"))
+            .unwrap_or_else(|e| panic!("{name}: {e} on valid input"));
+        assert_eq!(&out[..written], case.payload, "{name}: decode");
+    }
+
+    if !case.payload.is_empty() {
+        let mut out = vec![0u8; engine.decoded_len_estimate(case.payload.len())];
+        let _ = decode(engine, case.payload, &mut out);
+    }
+}

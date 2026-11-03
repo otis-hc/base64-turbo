@@ -1,10 +1,8 @@
-//! Compiles Turbo-Base64 from a checkout the user supplies; no source is vendored here.
+//! Compiles Turbo-Base64 from a user-supplied checkout, with the per-file flags of
+//! upstream's `makefile`.
 //!
-//! The per-file architecture flags mirror upstream's own `makefile` exactly, so the C
-//! competitor is built the way its author builds it. Every translation unit ends up in a
-//! single archive because `tb64ini` in the base unit references the vector kernels and the
-//! vector kernels reference the base tables; splitting them across archives would make the
-//! link order significant.
+//! Everything goes into one archive: the base unit and the vector kernels reference each
+//! other, so separate archives would make link order matter.
 
 use std::path::{Path, PathBuf};
 
@@ -37,18 +35,13 @@ fn main() {
 
     let groups: Vec<(Vec<PathBuf>, &[&str])> = match arch.as_str() {
         "x86_64" => vec![
-            // `-mno-avx` is not upstream's flag, it is insurance: this unit is the only
-            // one that defines `tb64ini`, `_tb64e`, `_tb64d`, `cpuini` and `cpustr`, and
-            // it guards them with `#ifndef __AVX__`. Anything that leaks AVX into this
-            // compile -- an inherited `CFLAGS=-march=native`, say -- makes all five
-            // vanish and the bench fails to link.
+            // This unit defines `tb64ini`, `_tb64e`, `_tb64d`, `cpuini` and `cpustr`
+            // under `#ifndef __AVX__`. `-mno-avx` (not upstream's) keeps an inherited
+            // `-march=native` from compiling them out.
             (vec![src.join("turbob64v128.c")], &["-mssse3", "-mno-avx"]),
-            // Upstream compiles turbob64v128.c a second time as an AVX build; the file
-            // renames its own symbols under `__AVX__`. It is copied to a distinct name
-            // first because two archive members may not share one: the linker resolves
-            // the symbol index by member name, and would silently pick the AVX object,
-            // which omits everything guarded by `#ifndef __AVX__` — `tb64ini`, `_tb64e`,
-            // `_tb64d`, `cpuini`, `cpustr`.
+            // Upstream builds the same file again as AVX, which renames its symbols.
+            // The copy gives it its own archive member name; with a shared name the
+            // linker may pick the AVX object, which lacks the symbols above.
             (
                 vec![copy_to(
                     &src.join("turbob64v128.c"),
@@ -84,9 +77,7 @@ fn main() {
     println!("cargo::rustc-cfg=tb64");
 }
 
-/// `cc` picks up `CFLAGS` from the environment, which would silently build the C
-/// competitor with flags its author never uses and make the comparison something other
-/// than what it claims to be.
+/// `cc` honors `CFLAGS`, which would build tb64 differently from upstream.
 fn warn_on_inherited_cflags() {
     for var in [
         "CFLAGS",
@@ -97,24 +88,21 @@ fn warn_on_inherited_cflags() {
         println!("cargo::rerun-if-env-changed={var}");
         if let Some(value) = std::env::var_os(var) {
             println!(
-                "cargo::warning={var}={value:?} is set. Turbo-Base64 is meant to be built \
-                 with its own per-file flags; inherited flags make the benchmark comparison \
-                 something other than upstream's own build."
+                "cargo::warning={var}={value:?} is set and overrides Turbo-Base64's own \
+                 per-file flags, so the benchmark no longer measures upstream's build."
             );
         }
     }
 }
 
-/// Copies `from` to `to`, returning `to`. Used to give the second build of a source file
-/// an object name of its own.
+/// Copies `from` to `to`, returning `to`.
 fn copy_to(from: &Path, to: &Path) -> PathBuf {
     std::fs::copy(from, to)
         .unwrap_or_else(|e| panic!("cannot copy {} to {}: {e}", from.display(), to.display()));
     to.to_path_buf()
 }
 
-/// Two archive members sharing a file name link in a way that depends on the linker, so
-/// refuse to build one rather than debug it later.
+/// Archive members sharing a name link unpredictably.
 fn assert_unique(objects: &[PathBuf]) {
     let mut names: Vec<_> = objects.iter().filter_map(|o| o.file_name()).collect();
     names.sort_unstable();

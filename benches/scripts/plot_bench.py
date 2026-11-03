@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """Turn raw `cargo bench` output into a throughput-vs-size chart.
 
-One line per implementation, two panels (encode, decode).
-
-The throughput axis is linear with a constant step and starts at zero, so equal
-vertical distance always means the same number of GiB/s -- an implementation
-that sits near the floor is drawn near the floor. Both panels share one axis.
-Payload size is log-spaced because the sweep doubles; that is the x axis only.
-Nothing is normalised, clipped or rescaled per series.
+Encode and decode panels share one linear GiB/s axis starting at zero; payload
+size is log-scaled. No series is normalised or rescaled.
 """
 import argparse
 import math
@@ -27,41 +22,40 @@ THRPT_RE = re.compile(
 
 UNIT_TO_GIB = {"KiB": 1 / 1048576, "MiB": 1 / 1024, "GiB": 1.0}
 
-LIBRARY_ORDER = ["Turbo", "Tb64", "Simd", "Ng", "Std"]
+LIBRARY_ORDER = ["Turbo", "Tb64", "Simd", "Ng", "Encodify", "Std"]
 LIBRARY_LABEL = {
     "Turbo": "base64-turbo",
     "Tb64": "Turbo-Base64 (C)",
     "Simd": "base64-simd",
     "Ng": "base64-ng",
+    "Encodify": "encodify",
     "Std": "base64",
 }
-# Short forms for the direct labels, where the full crate names do not fit.
+# Short forms for the point labels.
 LIBRARY_TAG = {
     "Turbo": "turbo",
     "Tb64": "tb64",
     "Simd": "simd",
     "Ng": "ng",
+    "Encodify": "encodify",
     "Std": "std",
 }
 
-# Memcpy is not a codec -- it is the copy roof for the same buffers, drawn as a
-# dashed neutral reference so the codec lines can be read against it.
+# The copy roofline for the same buffers, drawn dashed.
 CONTROL = "Memcpy"
 CONTROL_LABEL = "memcpy (roof)"
 CONTROL_TAG = "memcpy"
 CONTROL_COLOR = "#8a8983"
 
-# Validated against the data-viz six checks on both the light (#fcfcfb) and the
-# dark (#1a1a19) surface, since the PNG is transparent and gets read on either:
-# every slot clears 3:1 contrast on both, worst all-pairs normal-vision dE 16.3,
-# worst all-pairs CVD dE 6.9. That CVD figure sits in the 6-8 relief band, so
-# secondary encoding is mandatory and non-optional here: distinct marker symbols
-# plus a direct label on every line.
+# The PNG is transparent, so every colour clears 3:1 contrast on both light and
+# dark backgrounds. They are too close for some colour-blind readers, which is
+# why each line also gets its own marker and a direct label.
 COLORS = {
     "Turbo": "#256abf",  # blue
     "Tb64": "#9085e9",  # violet
     "Simd": "#d55181",  # magenta
     "Ng": "#008300",  # green
+    "Encodify": "#00838a",  # teal
     "Std": "#c98500",  # yellow
 }
 SYMBOLS = {
@@ -69,6 +63,7 @@ SYMBOLS = {
     "Tb64": "square",
     "Simd": "diamond",
     "Ng": "triangle-up",
+    "Encodify": "star",
     "Std": "x",
 }
 
@@ -127,7 +122,6 @@ def parse(text):
     return data
 
 
-
 def place_label(value, others, band, y_top):
     """Put the label above or below its point, whichever side is less crowded.
 
@@ -151,9 +145,7 @@ def render(data, out_path, source=None):
     x_lo, x_hi = xs[0], xs[-1]
     x_pad = (x_hi - x_lo) * 0.02
 
-    # One linear GiB/s axis with a constant step, shared by both panels: equal
-    # vertical distance always means the same number of GiB/s, and encode and
-    # decode can be compared against each other directly.
+    # One axis for both panels, so encode and decode compare directly.
     peak = max(v for phase in data.values() for row in phase.values() for v in row.values())
     y_step, y_top = nice_axis(peak)
 
@@ -201,10 +193,7 @@ def render(data, out_path, source=None):
                 col=1,
             )
 
-        # Label the fastest codec at each size, whichever it happens to be --
-        # the lead changes hands across the sweep. memcpy is excluded: it is the
-        # roof, not a competitor. Doubles as the secondary encoding the CVD band
-        # requires, so identity never rests on colour alone.
+        # Label the fastest codec at each size; memcpy is the roof, not a codec.
         for size in sizes:
             row_data = {
                 lib: v for lib, v in data[phase].get(size, {}).items() if lib in COLORS

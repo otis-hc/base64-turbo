@@ -1,4 +1,4 @@
-//! Throughput of `base64-turbo` against `base64`, `base64-simd`, `base64-ng`, and the
+//! Throughput of `base64-turbo` against `base64`, `base64-simd`, `base64-ng`, `encodify`, and the
 //! Turbo-Base64 C library when a checkout is present (see `benches/tb64-sys/README.md`).
 //!
 //! Every candidate uses its zero-allocation slice API on buffers reused across
@@ -12,7 +12,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     missing_docs,
-    clippy::too_many_lines
+    clippy::too_many_lines,
+    unsafe_code // Turbo-Base64 is called over FFI.
 )]
 
 use criterion::{
@@ -32,6 +33,7 @@ use base64::{
 };
 use base64_ng::STANDARD as NG_ENGINE;
 use base64_simd::{AsOut, STANDARD as SIMD_ENGINE};
+use encodify::base64::STANDARD as ENCODIFY_ENGINE;
 use tb64_sys as tb64;
 
 /// `len` usable bytes plus the trailing slack.
@@ -39,15 +41,14 @@ fn slack_buf(len: usize) -> Vec<u8> {
     vec![0u8; len + tb64::SLACK]
 }
 
-/// Whether `BENCH_TARGET` (comma-separated, default `turbo`) selects `target_name`.
-/// Targets: `turbo`, `std`, `simd`, `ng`, `tb64`, `memcpy` (roofline control), `all`.
-fn should_run(target_name: &str) -> bool {
-    let var = env::var("BENCH_TARGET").unwrap_or_else(|_| "turbo".to_string());
-    let targets: Vec<String> = var.split(',').map(|s| s.trim().to_lowercase()).collect();
-    if targets.contains(&"all".to_string()) {
-        return true;
-    }
-    targets.contains(&target_name.to_lowercase())
+/// Whether `BENCH_TARGET` (comma-separated, default `turbo`) selects `target`.
+/// Targets: `turbo`, `std`, `simd`, `ng`, `encodify`, `tb64`, `memcpy` (roofline control), `all`.
+fn should_run(target: &str) -> bool {
+    let targets = env::var("BENCH_TARGET").unwrap_or_else(|_| "turbo".to_string());
+    targets
+        .split(',')
+        .map(str::trim)
+        .any(|t| t.eq_ignore_ascii_case(target) || t.eq_ignore_ascii_case("all"))
 }
 
 /// Checks every candidate once through the benchmarked API, so no benchmark times an
@@ -82,6 +83,10 @@ fn verify_candidates(
         NG_ENGINE.encode_slice(input, encode_buf).unwrap(),
         encode_buf,
     );
+    expect_enc(
+        ENCODIFY_ENGINE.encode_slice(input, encode_buf).unwrap(),
+        encode_buf,
+    );
 
     let src = encoded;
     expect_dec(
@@ -97,6 +102,10 @@ fn verify_candidates(
         decode_buf,
     );
     expect_dec(NG_ENGINE.decode_slice(src, decode_buf).unwrap(), decode_buf);
+    expect_dec(
+        ENCODIFY_ENGINE.decode_slice(src, decode_buf).unwrap(),
+        decode_buf,
+    );
 
     if tb64::AVAILABLE {
         // SAFETY: `tb64::init` ran in `bench_comparison`, and both buffers were allocated
@@ -127,15 +136,7 @@ fn bench_comparison(c: &mut Criterion) {
     group.confidence_level(0.99);
     group.significance_level(0.01);
 
-    let sizes = [
-        32,               // 32 B
-        512,              // 512 B
-        4 * 1024,         // 4 KB
-        64 * 1024,        // 64 KB
-        512 * 1024,       // 512 KB
-        1024 * 1024,      // 1 MB
-        10 * 1024 * 1024, // 10 MB
-    ];
+    let sizes = [32, 512, 4 << 10, 64 << 10, 512 << 10, 1 << 20, 10 << 20];
 
     for size in &sizes {
         // Inputs carry the slack too, but every candidate gets the exact-length slice.
@@ -194,7 +195,7 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        if should_run("std") || should_run("base64") {
+        if should_run("std") {
             group.bench_with_input(BenchmarkId::new("Encode/Std", size), &input, |b, d| {
                 b.iter(|| std_engine.encode_slice(black_box(d), black_box(&mut encode_buf)));
             });
@@ -213,6 +214,12 @@ fn bench_comparison(c: &mut Criterion) {
         if should_run("ng") {
             group.bench_with_input(BenchmarkId::new("Encode/Ng", size), &input, |b, d| {
                 b.iter(|| NG_ENGINE.encode_slice(black_box(d), black_box(&mut encode_buf)));
+            });
+        }
+
+        if should_run("encodify") {
+            group.bench_with_input(BenchmarkId::new("Encode/Encodify", size), &input, |b, d| {
+                b.iter(|| ENCODIFY_ENGINE.encode_slice(black_box(d), black_box(&mut encode_buf)));
             });
         }
 
@@ -241,7 +248,7 @@ fn bench_comparison(c: &mut Criterion) {
             });
         }
 
-        if should_run("std") || should_run("base64") {
+        if should_run("std") {
             group.bench_with_input(BenchmarkId::new("Decode/Std", size), &encoded, |b, s| {
                 b.iter(|| std_engine.decode_slice(black_box(s), black_box(&mut decode_buf)));
             });
@@ -261,6 +268,18 @@ fn bench_comparison(c: &mut Criterion) {
             group.bench_with_input(BenchmarkId::new("Decode/Ng", size), &encoded, |b, s| {
                 b.iter(|| NG_ENGINE.decode_slice(black_box(s), black_box(&mut decode_buf)));
             });
+        }
+
+        if should_run("encodify") {
+            group.bench_with_input(
+                BenchmarkId::new("Decode/Encodify", size),
+                &encoded,
+                |b, s| {
+                    b.iter(|| {
+                        ENCODIFY_ENGINE.decode_slice(black_box(s), black_box(&mut decode_buf))
+                    });
+                },
+            );
         }
     }
 

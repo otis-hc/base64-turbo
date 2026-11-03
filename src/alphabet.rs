@@ -182,13 +182,13 @@ impl Alphabet {
     }
 
     /// Whether the AVX2 and NEON kernels can serve this alphabet.
-    #[cfg(arithmetic_simd)]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     pub(crate) const fn has_arithmetic_kernels(&self) -> bool {
         !matches!(self.kind, Kind::Custom)
     }
 
-    #[cfg(arithmetic_simd)]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
     pub(crate) const fn is_url_safe(&self) -> bool {
         matches!(self.kind, Kind::UrlSafe)
@@ -212,8 +212,11 @@ pub(crate) static STANDARD_TABLE: Alphabet = Alphabet::build(STANDARD_CHARS);
 
 pub(crate) static URL_SAFE_TABLE: Alphabet = Alphabet::build(URL_SAFE_CHARS);
 
-/// For the verification harnesses, which enumerate the built-ins by flag.
-#[cfg(all(unsafe_simd, any(kani, test)))]
+/// For the kernel tests, which enumerate the built-ins by flag.
+#[cfg(all(
+    test,
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(crate) const fn builtin(url_safe: bool) -> &'static Alphabet {
     if url_safe {
         &URL_SAFE_TABLE

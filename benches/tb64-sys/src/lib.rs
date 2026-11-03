@@ -1,34 +1,22 @@
 //! Minimal FFI shim over [Turbo-Base64](https://github.com/powturbo/Turbo-Base64), used
 //! only by the `base64-turbo` benchmarks.
 //!
-//! No Turbo-Base64 code lives in this repository; the build script compiles a checkout the
-//! user supplies. When that checkout is absent the whole crate degrades to [`AVAILABLE`]
-//! being `false` and the benchmark skips its tb64 candidates.
+//! The build script compiles a user-supplied checkout; without one, [`AVAILABLE`] is
+//! `false` and the benchmark skips tb64.
 //!
-//! The calls here go straight to `_tb64e` / `_tb64d`, the function pointers upstream
-//! documents as the fastest entry point ("saving a function call + a check instruction"),
-//! rather than the `tb64enc` / `tb64dec` wrappers. Nothing is validated on this side
-//! either: bounds checks the C caller would not pay for are not added here.
+//! Calls go straight to the `_tb64e` / `_tb64d` function pointers, which upstream
+//! documents as its fastest entry point, and add no checks a C caller wouldn't pay for.
 
 #![allow(unsafe_code)]
 
 /// Whether the C library was found and linked in.
 pub const AVAILABLE: bool = cfg!(tb64);
 
-/// Trailing bytes every buffer handed to [`encode`] and [`decode`] must have beyond the
-/// length the codec actually needs.
+/// Extra trailing bytes every buffer passed to [`encode`] and [`decode`] must have.
 ///
-/// Upstream's own driver allocates its *input* buffer at the encoded length, so the vector
-/// kernels are never run against an exactly sized buffer, and the short-string variants are
-/// documented to read up to 32 bytes past the input end. 64 covers both with a cache line
-/// to spare.
+/// Upstream never runs its kernels on exactly sized buffers, and documents reads of up
+/// to 32 bytes past the input.
 pub const SLACK: usize = 64;
-
-/// Base64 length of `n` input bytes, padded — matches `tb64enclen`.
-#[must_use]
-pub const fn encoded_len(n: usize) -> usize {
-    n.div_ceil(3) * 4
-}
 
 #[cfg(tb64)]
 mod ffi {
@@ -50,9 +38,9 @@ mod ffi {
 
 /// Runs the CPU detection that installs the kernels behind `_tb64e` / `_tb64d`.
 ///
-/// Must be called once before [`encode`] or [`decode`]; until then both point at the
-/// scalar fallback. `isshort` is left at 0: the short-string variants skip validation,
-/// which would not be a like-for-like comparison against decoders that check their input.
+/// Must be called once before [`encode`] or [`decode`]; until then both are scalar.
+/// `isshort` stays 0: the short-string variants skip validation, unlike every other
+/// candidate.
 pub fn init() {
     #[cfg(tb64)]
     // SAFETY: `tb64ini` only writes tb64's own globals. Called before any codec call.
@@ -80,13 +68,12 @@ pub fn isa() -> String {
 ///
 /// # Safety
 ///
-/// [`init`] must have been called, and `dst` must be at least
-/// [`encoded_len`]`(src.len()) + `[`SLACK`] bytes long.
+/// [`init`] must have been called, and `dst` must be at least the padded encoded length
+/// plus [`SLACK`] bytes long.
 #[must_use]
 pub unsafe fn encode(src: &[u8], dst: &mut [u8]) -> usize {
     #[cfg(tb64)]
-    // SAFETY: the caller guarantees `dst` is large enough, including the slack the vector
-    // kernels may touch past the encoded length.
+    // SAFETY: upheld by the caller.
     let written = unsafe { (ffi::_tb64e)(src.as_ptr(), src.len(), dst.as_mut_ptr()) };
     #[cfg(not(tb64))]
     let written = unavailable(src, dst);
@@ -102,7 +89,7 @@ pub unsafe fn encode(src: &[u8], dst: &mut [u8]) -> usize {
 #[must_use]
 pub unsafe fn decode(src: &[u8], dst: &mut [u8]) -> usize {
     #[cfg(tb64)]
-    // SAFETY: as `encode`.
+    // SAFETY: upheld by the caller.
     let written = unsafe { (ffi::_tb64d)(src.as_ptr(), src.len(), dst.as_mut_ptr()) };
     #[cfg(not(tb64))]
     let written = unavailable(src, dst);

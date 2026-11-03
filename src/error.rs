@@ -1,10 +1,11 @@
 /// Errors returned by the encode and decode entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The input length is not a valid Base64 length for this engine.
     ///
-    /// A padded engine requires a multiple of 4; an unpadded one rejects a
-    /// final group of a single character.
+    /// A padded engine requires a multiple of 4; an unpadded or
+    /// pad-indifferent one rejects a final group of a single character.
     InvalidLength,
 
     /// The input contains a byte outside the engine's alphabet, or a `=` where

@@ -12,37 +12,37 @@
 //!
 //! Past the LLC both kernels are memory bound; see [`nontemporal_min`].
 
-use crate::{Config, Error};
+use super::x86::{
+    NtFence, load_i32x16, load_masked, load_masked_or, load512, store_masked, store512, stream512,
+};
+use super::{window, window_mut};
+use crate::cpu::kernel;
+use crate::{Config, Error, scalar};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m512i, _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_loadu_epi8,
-    _mm512_mask_storeu_epi8, _mm512_maskz_loadu_epi8, _mm512_movepi8_mask, _mm512_or_si512,
+    __m512i, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_movepi8_mask, _mm512_or_si512,
     _mm512_set1_epi8, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_set1_epi64,
-    _mm512_setzero_si512, _mm512_storeu_si512, _mm512_ternarylogic_epi32,
+    _mm512_setzero_si512, _mm512_ternarylogic_epi32,
 };
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m512i, _mm512_loadu_si512, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mask_loadu_epi8,
-    _mm512_mask_storeu_epi8, _mm512_maskz_loadu_epi8, _mm512_movepi8_mask, _mm512_or_si512,
+    __m512i, _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_movepi8_mask, _mm512_or_si512,
     _mm512_set1_epi8, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_set1_epi64,
-    _mm512_setzero_si512, _mm512_storeu_si512, _mm512_ternarylogic_epi32,
+    _mm512_setzero_si512, _mm512_ternarylogic_epi32,
 };
 
-// Miri cannot execute these; see the `zmm_*` shims below.
-#[cfg(all(not(miri), target_arch = "x86"))]
+#[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    _mm_sfence, _mm512_multishift_epi64_epi8, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
-    _mm512_stream_si512,
+    _mm512_multishift_epi64_epi8, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
 };
-#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    _mm_sfence, _mm512_multishift_epi64_epi8, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
-    _mm512_stream_si512,
+    _mm512_multishift_epi64_epi8, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
 };
 
-#[cfg(any(kani, test, miri))]
-mod verify;
+#[cfg(test)]
+mod tests;
 
 /// `vpermb` control gathering 48 input bytes into 8 qwords of
 /// `[b2,b1,b0, b5,b4,b3, x,x]`, which makes every 6-bit field a contiguous bit
@@ -124,8 +124,7 @@ const VBMI_STREAM_PACK: [[u8; 64]; 3] = [
     build_stream_pack(2),
 ];
 
-// Strides. The Kani index proofs in `verify` import these rather than
-// restating them.
+// Strides.
 
 const ENC_VEC: usize = 64;
 const ENC_VEC_IN: usize = 48;
@@ -152,24 +151,13 @@ const DEC_QUAD_MIN: usize = DEC_QUAD_IN + DEC_LEAD;
 const DEC_SINGLE_MIN: usize = DEC_VEC_IN + DEC_LEAD;
 const DEC_MASKED_MIN: usize = DEC_GROUP + DEC_LEAD;
 
-const LOW_48: u64 = (1u64 << DEC_VEC_OUT) - 1;
-
-/// Floor of the streaming gate, and the bound the Kani stream-peel proofs
-/// assume. It must leave a whole quad step after the worst-case alignment peel
-/// (asserted below).
-#[cfg(not(miri))]
+/// Floor of the streaming gate. It must leave a whole quad step after the
+/// worst-case alignment peel (asserted below).
 const NONTEMPORAL_FLOOR: usize = 512 * 1024;
-/// Lowered so Miri's small inputs reach the streaming tier and its peel.
-#[cfg(miri)]
-const NONTEMPORAL_FLOOR: usize = 1024;
 
 /// Input length from which the top tier streams. Compared against input bytes
 /// when encoding and characters when decoding; the measured crossover is at
 /// the same input length for both.
-///
-/// Past the LLC each kernel sits on memory bandwidth (~24 GiB/s encode, ~32
-/// decode on one Zen 5 core), and skipping read-for-ownership on the
-/// destination is the only thing left that moves.
 #[inline]
 fn nontemporal_min() -> usize {
     super::nontemporal_min(NONTEMPORAL_FLOOR)
@@ -186,106 +174,28 @@ const _: () = assert!(
     "NONTEMPORAL_FLOOR must leave a full quad step after the worst-case alignment peel"
 );
 
-// Miri cannot run the VBMI permutes or streaming stores, so these route to the
-// Intel-pseudocode models and plain stores under Miri.
-
-#[cfg(miri)]
-use self::verify::intrinsic_models as m;
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn zmm_permutexvar_epi8(idx: __m512i, a: __m512i) -> __m512i {
-    #[cfg(miri)]
-    {
-        unsafe { m::permutexvar_epi8_model(idx, a) }
-    }
-    #[cfg(not(miri))]
-    {
-        _mm512_permutexvar_epi8(idx, a)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn zmm_permutex2var_epi8(a: __m512i, idx: __m512i, b: __m512i) -> __m512i {
-    #[cfg(miri)]
-    {
-        unsafe { m::permutex2var_epi8_model(a, idx, b) }
-    }
-    #[cfg(not(miri))]
-    {
-        _mm512_permutex2var_epi8(a, idx, b)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn zmm_multishift_epi64_epi8(a: __m512i, b: __m512i) -> __m512i {
-    #[cfg(miri)]
-    {
-        unsafe { m::multishift_epi64_epi8_model(a, b) }
-    }
-    #[cfg(not(miri))]
-    {
-        _mm512_multishift_epi64_epi8(a, b)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn zmm_stream(dst: *mut __m512i, val: __m512i) {
-    #[cfg(miri)]
-    unsafe {
-        _mm512_storeu_si512(dst, val);
-    }
-    #[cfg(not(miri))]
-    unsafe {
-        _mm512_stream_si512(dst, val);
-    }
-}
-
-#[inline]
-fn sfence() {
-    #[cfg(not(miri))]
-    unsafe {
-        _mm_sfence();
-    }
-}
-
-/// Encodes the trailing 1-2 bytes inline. Returns `false` without writing if
-/// `dst` lacks room.
-///
-/// # Safety
-/// `src` must have `left` readable bytes, `left` must be 1 or 2, and `dst`
-/// must be valid for `room` writable bytes.
-#[inline]
-unsafe fn encode_final_group(
-    config: &Config,
-    src: *const u8,
-    dst: *mut u8,
-    left: usize,
-    room: usize,
-) -> bool {
+/// Encodes the trailing 1-2 bytes of `src` inline. Returns `false` without
+/// writing if `dst` lacks room.
+fn encode_final_group(config: &Config, src: &[u8], dst: &mut [u8]) -> bool {
+    let left = src.len();
+    debug_assert!(matches!(left, 1 | 2));
     let out = if config.padding { 4 } else { left + 1 };
-    if out > room {
+    let Some(dst) = dst.get_mut(..out) else {
         return false;
-    }
+    };
     let a = config.alphabet.as_bytes();
-    let b0 = unsafe { *src };
-    let b1 = if left == 2 { unsafe { *src.add(1) } } else { 0 };
-    let n = (u32::from(b0) << 16) | (u32::from(b1) << 8);
-    unsafe {
-        *dst = a[(n >> 18) as usize & 0x3F];
-        *dst.add(1) = a[(n >> 12) as usize & 0x3F];
-        if left == 2 {
-            *dst.add(2) = a[(n >> 6) as usize & 0x3F];
+    let b1 = if left == 2 { src[1] } else { 0 };
+    let n = (u32::from(src[0]) << 16) | (u32::from(b1) << 8);
+    dst[0] = a[(n >> 18) as usize & 0x3F];
+    dst[1] = a[(n >> 12) as usize & 0x3F];
+    if left == 2 {
+        dst[2] = a[(n >> 6) as usize & 0x3F];
+    }
+    if config.padding {
+        if left == 1 {
+            dst[2] = b'=';
         }
-        if config.padding {
-            if left == 1 {
-                *dst.add(2) = b'=';
-            }
-            *dst.add(3) = b'=';
-        }
+        dst[3] = b'=';
     }
     true
 }
@@ -295,24 +205,14 @@ unsafe fn encode_final_group(
 ///
 /// Returns `None` for anything else (a misplaced `=`, padding on an unpadded
 /// config, no room) so the scalar kernel applies its rules.
-///
-/// # Safety
-/// `src` must have four readable characters, and `dst` must be valid for
-/// `room` writable bytes.
-#[inline]
-unsafe fn decode_final_group(
+fn decode_final_group(
     config: &Config,
-    src: *const u8,
-    dst: *mut u8,
-    room: usize,
+    [c0, c1, c2, c3]: [u8; 4],
+    dst: &mut [u8],
 ) -> Option<Result<usize, Error>> {
-    let c0 = unsafe { *src };
-    let c1 = unsafe { *src.add(1) };
-    let c2 = unsafe { *src.add(2) };
-    let c3 = unsafe { *src.add(3) };
     let pad = usize::from(c2 == b'=') + usize::from(c3 == b'=');
     let shape_ok = c0 != b'=' && c1 != b'=' && (c2 != b'=' || c3 == b'=');
-    if !shape_ok || (pad > 0 && !config.padding) || 3 - pad > room {
+    if !shape_ok || (pad > 0 && !config.padding) || 3 - pad > dst.len() {
         return None;
     }
     let t = config.alphabet.decode_table();
@@ -328,122 +228,110 @@ unsafe fn decode_final_group(
         return Some(Err(Error::InvalidCharacter));
     }
     let n = (u32::from(d0) << 18) | (u32::from(d1) << 12) | (u32::from(d2) << 6) | u32::from(d3);
-    let b = n.to_be_bytes();
-    unsafe {
-        *dst = b[1];
-        if pad < 2 {
-            *dst.add(1) = b[2];
-        }
-        if pad == 0 {
-            *dst.add(2) = b[3];
-        }
-    }
-    Some(Ok(3 - pad))
+    let written = 3 - pad;
+    dst[..written].copy_from_slice(&n.to_be_bytes()[1..=written]);
+    Some(Ok(written))
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-pub(crate) unsafe fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst_slice: &mut [u8]) {
-    let mut src = input.as_ptr();
-    let dst_start = dst_slice.as_mut_ptr();
-    let mut dst = dst_start;
-    let mut rem = input.len();
+kernel! { Avx512Vbmi =>
+    /// Encodes `input` into `dst`, which must hold its encoded length.
+    pub(crate) fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst: &mut [u8]) {
+        // The next step reads `input[i..]` and writes `dst[o..]`; `rem` is
+        // what is left of `input`.
+        let (mut i, mut o) = (0, 0);
+        let mut rem = input.len();
 
-    let gather = unsafe { _mm512_loadu_si512(VBMI_ENCODE_GATHER.as_ptr().cast()) };
-    let shifts = _mm512_set1_epi64(VBMI_MULTISHIFT);
+        let gather = load512(&VBMI_ENCODE_GATHER);
+        let shifts = _mm512_set1_epi64(VBMI_MULTISHIFT);
 
-    // `vpermb` ignores each index's top 2 bits, so they need no masking.
-    let alphabet =
-        unsafe { _mm512_loadu_si512(config.alphabet.as_bytes().as_ptr().cast::<__m512i>()) };
+        // `vpermb` ignores each index's top 2 bits, so they need no masking.
+        let alphabet = load512(config.alphabet.as_bytes());
 
-    // 48 input bytes -> 64 characters.
-    macro_rules! encode_vec {
-        ($v:expr) => {{
-            let raw = $v;
-            let g = unsafe { zmm_permutexvar_epi8(gather, raw) };
-            let indices = unsafe { zmm_multishift_epi64_epi8(shifts, g) };
-            unsafe { zmm_permutexvar_epi8(indices, alphabet) }
-        }};
-    }
-    macro_rules! load_48 {
-        ($off:expr) => {{ unsafe { _mm512_loadu_si512(src.add($off).cast()) } }};
-    }
-
-    // 192 input bytes -> 256 characters.
-    macro_rules! encode_quad {
-        ($store:ident) => {{
-            let r0 = encode_vec!(load_48!(0));
-            let r1 = encode_vec!(load_48!(ENC_VEC_IN));
-            let r2 = encode_vec!(load_48!(2 * ENC_VEC_IN));
-            let r3 = encode_vec!(load_48!(3 * ENC_VEC_IN));
-            unsafe { $store(dst.cast(), r0) };
-            unsafe { $store(dst.add(ENC_VEC_OUT).cast(), r1) };
-            unsafe { $store(dst.add(2 * ENC_VEC_OUT).cast(), r2) };
-            unsafe { $store(dst.add(3 * ENC_VEC_OUT).cast(), r3) };
-            src = unsafe { src.add(ENC_QUAD_IN) };
-            dst = unsafe { dst.add(ENC_QUAD_OUT) };
-            rem -= ENC_QUAD_IN;
-        }};
-    }
-
-    // `take`: whole groups, at most 48 bytes.
-    macro_rules! encode_masked {
-        ($take:expr) => {{
-            let take = $take;
-            let out = take / ENC_GROUP * 4;
-            let v = unsafe { _mm512_maskz_loadu_epi8(u64::MAX >> (ENC_VEC - take), src.cast()) };
-            let chars = encode_vec!(v);
-            unsafe {
-                _mm512_mask_storeu_epi8(dst.cast::<i8>(), u64::MAX >> (ENC_VEC - out), chars)
+        // 48 input bytes -> 64 characters.
+        macro_rules! encode_vec {
+            ($v:expr) => {{
+                let g = _mm512_permutexvar_epi8(gather, $v);
+                let indices = _mm512_multishift_epi64_epi8(shifts, g);
+                _mm512_permutexvar_epi8(indices, alphabet)
+            }};
+        }
+        macro_rules! load_48 {
+            ($off:expr) => {
+                load512(window(input, i + $off))
             };
-            src = unsafe { src.add(take) };
-            dst = unsafe { dst.add(out) };
-            rem -= take;
-        }};
-    }
-
-    if rem >= ENC_QUAD_MIN {
-        // `vmovntdq` needs 64-byte alignment. One masked peel gets there, but
-        // only from a 4-byte-aligned `dst`, since each group emits 4 characters.
-        if rem >= nontemporal_min() && dst.addr().is_multiple_of(4) {
-            let head = (ENC_VEC - (dst.addr() & (ENC_VEC - 1))) & (ENC_VEC - 1);
-            if head > 0 {
-                encode_masked!(head / 4 * ENC_GROUP);
-            }
-            debug_assert!(dst.addr().is_multiple_of(ENC_VEC));
-            // Re-test alignment so a missed peel cannot fault.
-            while dst.addr().is_multiple_of(ENC_VEC) && rem >= ENC_QUAD_MIN {
-                encode_quad!(zmm_stream);
-            }
-            sfence();
         }
 
-        while rem >= ENC_QUAD_MIN {
-            encode_quad!(_mm512_storeu_si512);
+        // 192 input bytes -> 256 characters.
+        macro_rules! encode_quad {
+            ($store:ident $(, $fence:expr)?) => {{
+                let r0 = encode_vec!(load_48!(0));
+                let r1 = encode_vec!(load_48!(ENC_VEC_IN));
+                let r2 = encode_vec!(load_48!(2 * ENC_VEC_IN));
+                let r3 = encode_vec!(load_48!(3 * ENC_VEC_IN));
+                $store($($fence,)? window_mut(dst, o), r0);
+                $store($($fence,)? window_mut(dst, o + ENC_VEC_OUT), r1);
+                $store($($fence,)? window_mut(dst, o + 2 * ENC_VEC_OUT), r2);
+                $store($($fence,)? window_mut(dst, o + 3 * ENC_VEC_OUT), r3);
+                i += ENC_QUAD_IN;
+                o += ENC_QUAD_OUT;
+                rem -= ENC_QUAD_IN;
+            }};
         }
-    }
 
-    while rem >= ENC_SINGLE_MIN {
-        let r = encode_vec!(load_48!(0));
-        unsafe { _mm512_storeu_si512(dst.cast(), r) };
-        src = unsafe { src.add(ENC_VEC_IN) };
-        dst = unsafe { dst.add(ENC_VEC_OUT) };
-        rem -= ENC_VEC_IN;
-    }
+        // `take`: whole groups, at most 48 bytes.
+        macro_rules! encode_masked {
+            ($take:expr) => {{
+                let take = $take;
+                let out = take / ENC_GROUP * 4;
+                let chars = encode_vec!(load_masked(&input[i..i + take]));
+                store_masked(&mut dst[o..o + out], chars);
+                i += take;
+                o += out;
+                rem -= take;
+            }};
+        }
 
-    // At most twice: `rem < 64` here.
-    while rem >= ENC_GROUP {
-        encode_masked!((rem - rem % ENC_GROUP).min(ENC_VEC_IN));
-    }
+        if rem >= ENC_QUAD_MIN {
+            // `vmovntdq` needs 64-byte alignment. One masked peel gets there,
+            // but only from a 4-byte-aligned `dst`, since each group emits 4
+            // characters.
+            let base = dst.as_ptr().addr();
+            if rem >= nontemporal_min() && (base + o).is_multiple_of(4) {
+                let fence = NtFence::new();
+                let head = (ENC_VEC - ((base + o) & (ENC_VEC - 1))) & (ENC_VEC - 1);
+                if head > 0 {
+                    encode_masked!(head / 4 * ENC_GROUP);
+                }
+                debug_assert!((base + o).is_multiple_of(ENC_VEC));
+                while rem >= ENC_QUAD_MIN {
+                    encode_quad!(stream512, &fence);
+                }
+            }
 
-    let dst_off = unsafe { dst.offset_from(dst_start) }.cast_unsigned();
-    debug_assert!(rem < ENC_GROUP);
-    if rem == 0 {
-        return;
+            while rem >= ENC_QUAD_MIN {
+                encode_quad!(store512);
+            }
+        }
+
+        while rem >= ENC_SINGLE_MIN {
+            let r = encode_vec!(load_48!(0));
+            store512(window_mut(dst, o), r);
+            i += ENC_VEC_IN;
+            o += ENC_VEC_OUT;
+            rem -= ENC_VEC_IN;
+        }
+
+        // At most twice: `rem < 64` here.
+        while rem >= ENC_GROUP {
+            encode_masked!((rem - rem % ENC_GROUP).min(ENC_VEC_IN));
+        }
+
+        debug_assert!(rem < ENC_GROUP);
+        if rem == 0 || encode_final_group(config, &input[i..], &mut dst[o..]) {
+            return;
+        }
+        scalar::encode_slice(config, &input[i..], &mut dst[o..]);
     }
-    if unsafe { encode_final_group(config, src, dst, rem, dst_slice.len() - dst_off) } {
-        return;
-    }
-    unsafe { super::tail::encode(config, input, src, dst_slice, dst_off) };
 }
 
 #[derive(Clone, Copy)]
@@ -458,83 +346,77 @@ struct DecodeLuts {
     fill: __m512i,
 }
 
-/// Decodes `take` characters (whole groups, at most 64). Returns this step's
-/// validity bits for the caller to fold in.
-///
-/// # Safety
-/// `src` must have `take` characters and `dst` room for `take / 4 * 3` bytes.
+/// Decodes `src` (whole groups, at most 64 characters) into `dst`, which
+/// holds exactly its output. Returns this step's validity bits for the caller
+/// to fold in.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn decode_masked_step(
-    luts: &DecodeLuts,
-    src: *const u8,
-    dst: *mut u8,
-    take: usize,
-) -> __m512i {
-    let out = take / DEC_GROUP * 3;
-    let v =
-        unsafe { _mm512_mask_loadu_epi8(luts.fill, u64::MAX >> (DEC_VEC_IN - take), src.cast()) };
-    let idx = unsafe { zmm_permutex2var_epi8(luts.lut_lo, v, luts.lut_hi) };
+fn decode_masked_step(luts: &DecodeLuts, src: &[u8], dst: &mut [u8]) -> __m512i {
+    let v = load_masked_or(luts.fill, src);
+    let idx = _mm512_permutex2var_epi8(luts.lut_lo, v, luts.lut_hi);
     let m = _mm512_maddubs_epi16(idx, luts.pack_l1);
-    let p = unsafe { zmm_permutexvar_epi8(luts.pack, _mm512_madd_epi16(m, luts.pack_l2)) };
-    unsafe { _mm512_mask_storeu_epi8(dst.cast::<i8>(), u64::MAX >> (DEC_VEC_IN - out), p) };
+    let p = _mm512_permutexvar_epi8(luts.pack, _mm512_madd_epi16(m, luts.pack_l2));
+    store_masked(dst, p);
     _mm512_ternarylogic_epi32::<0xFE>(_mm512_setzero_si512(), v, idx)
 }
 
 struct StreamState {
-    src: *const u8,
-    dst: *mut u8,
+    i: usize,
+    o: usize,
     rem: usize,
     bad: __m512i,
 }
 
-/// The decoder's streaming tier, using the [`VBMI_STREAM_PACK`] packer.
-///
-/// # Safety
-/// `src`/`dst` must have `rem` characters and the corresponding output bytes
-/// available, and `rem` must be at least [`NONTEMPORAL_FLOOR`].
+/// The decoder's streaming tier, using the [`VBMI_STREAM_PACK`] packer,
+/// from `input[i..]` and `dst[o..]` with `rem` characters left.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn decode_stream_loop(
+fn decode_stream_loop(
+    fence: &NtFence,
     luts: &DecodeLuts,
-    mut src: *const u8,
-    mut dst: *mut u8,
-    mut rem: usize,
+    input: &[u8],
+    dst: &mut [u8],
+    StreamState {
+        mut i,
+        mut o,
+        mut rem,
+        mut bad,
+    }: StreamState,
 ) -> StreamState {
-    let mut bad = _mm512_setzero_si512();
-
     // Peel to 64-byte alignment. 3 is coprime with 64, so whole groups reach
     // a boundary from any address within `head < 192` bytes.
-    let mut head = (DEC_VEC_IN - (dst.addr() & (DEC_VEC_IN - 1))) & (DEC_VEC_IN - 1);
+    let base = dst.as_ptr().addr();
+    let mut head = (DEC_VEC_IN - ((base + o) & (DEC_VEC_IN - 1))) & (DEC_VEC_IN - 1);
     while !head.is_multiple_of(3) {
         head += DEC_VEC_IN;
     }
     let mut chars = head / 3 * DEC_GROUP;
     while chars > 0 && rem >= DEC_QUAD_MIN {
         let take = chars.min(DEC_VEC_IN);
-        bad = _mm512_or_si512(bad, unsafe { decode_masked_step(luts, src, dst, take) });
-        src = unsafe { src.add(take) };
-        dst = unsafe { dst.add(take / DEC_GROUP * 3) };
+        let out = take / DEC_GROUP * 3;
+        let step = decode_masked_step(luts, &input[i..i + take], &mut dst[o..o + out]);
+        bad = _mm512_or_si512(bad, step);
+        i += take;
+        o += out;
         rem -= take;
         chars -= take;
     }
-    debug_assert!(dst.addr().is_multiple_of(DEC_VEC_IN));
+    debug_assert!((base + o).is_multiple_of(DEC_VEC_IN));
 
-    let pack0 = unsafe { _mm512_loadu_si512(VBMI_STREAM_PACK[0].as_ptr().cast()) };
-    let pack1 = unsafe { _mm512_loadu_si512(VBMI_STREAM_PACK[1].as_ptr().cast()) };
-    let pack2 = unsafe { _mm512_loadu_si512(VBMI_STREAM_PACK[2].as_ptr().cast()) };
+    let pack0 = load512(&VBMI_STREAM_PACK[0]);
+    let pack1 = load512(&VBMI_STREAM_PACK[1]);
+    let pack2 = load512(&VBMI_STREAM_PACK[2]);
 
-    // Re-test alignment so a missed peel cannot fault.
-    while dst.addr().is_multiple_of(DEC_VEC_IN) && rem >= DEC_QUAD_MIN {
-        let v0 = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
-        let v1 = unsafe { _mm512_loadu_si512(src.add(DEC_VEC_IN).cast::<__m512i>()) };
-        let v2 = unsafe { _mm512_loadu_si512(src.add(2 * DEC_VEC_IN).cast::<__m512i>()) };
-        let v3 = unsafe { _mm512_loadu_si512(src.add(3 * DEC_VEC_IN).cast::<__m512i>()) };
+    while rem >= DEC_QUAD_MIN {
+        let v0 = load512(window(input, i));
+        let v1 = load512(window(input, i + DEC_VEC_IN));
+        let v2 = load512(window(input, i + 2 * DEC_VEC_IN));
+        let v3 = load512(window(input, i + 3 * DEC_VEC_IN));
 
-        let i0 = unsafe { zmm_permutex2var_epi8(luts.lut_lo, v0, luts.lut_hi) };
-        let i1 = unsafe { zmm_permutex2var_epi8(luts.lut_lo, v1, luts.lut_hi) };
-        let i2 = unsafe { zmm_permutex2var_epi8(luts.lut_lo, v2, luts.lut_hi) };
-        let i3 = unsafe { zmm_permutex2var_epi8(luts.lut_lo, v3, luts.lut_hi) };
+        let i0 = _mm512_permutex2var_epi8(luts.lut_lo, v0, luts.lut_hi);
+        let i1 = _mm512_permutex2var_epi8(luts.lut_lo, v1, luts.lut_hi);
+        let i2 = _mm512_permutex2var_epi8(luts.lut_lo, v2, luts.lut_hi);
+        let i3 = _mm512_permutex2var_epi8(luts.lut_lo, v3, luts.lut_hi);
 
         let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
         let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
@@ -547,147 +429,157 @@ unsafe fn decode_stream_loop(
         let f2 = fold(i2);
         let f3 = fold(i3);
 
-        let o0 = unsafe { zmm_permutex2var_epi8(f0, pack0, f1) };
-        let o1 = unsafe { zmm_permutex2var_epi8(f1, pack1, f2) };
-        let o2 = unsafe { zmm_permutex2var_epi8(f2, pack2, f3) };
-        unsafe { zmm_stream(dst.cast(), o0) };
-        unsafe { zmm_stream(dst.add(DEC_VEC_IN).cast(), o1) };
-        unsafe { zmm_stream(dst.add(2 * DEC_VEC_IN).cast(), o2) };
+        // `stream512` re-tests alignment, so a missed peel cannot fault.
+        stream512(
+            fence,
+            window_mut(dst, o),
+            _mm512_permutex2var_epi8(f0, pack0, f1),
+        );
+        stream512(
+            fence,
+            window_mut(dst, o + DEC_VEC_IN),
+            _mm512_permutex2var_epi8(f1, pack1, f2),
+        );
+        stream512(
+            fence,
+            window_mut(dst, o + 2 * DEC_VEC_IN),
+            _mm512_permutex2var_epi8(f2, pack2, f3),
+        );
 
-        src = unsafe { src.add(DEC_QUAD_IN) };
-        dst = unsafe { dst.add(DEC_QUAD_OUT) };
+        i += DEC_QUAD_IN;
+        o += DEC_QUAD_OUT;
         rem -= DEC_QUAD_IN;
     }
-    sfence();
 
-    StreamState { src, dst, rem, bad }
+    StreamState { i, o, rem, bad }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-pub(crate) unsafe fn decode_slice_avx512_vbmi(
-    config: &Config,
-    input: &[u8],
-    dst_slice: &mut [u8],
-) -> Result<usize, Error> {
-    let mut src = input.as_ptr();
-    let dst_start = dst_slice.as_mut_ptr();
-    let mut dst = dst_start;
-    let mut rem = input.len();
+kernel! { Avx512Vbmi =>
+    /// Decodes `input` into `dst`, which must hold its decoded length.
+    pub(crate) fn decode_slice_avx512_vbmi(
+        config: &Config,
+        input: &[u8],
+        dst: &mut [u8],
+    ) -> Result<usize, Error> {
+        // As in the encoder.
+        let (mut i, mut o) = (0, 0);
+        let mut rem = input.len();
 
-    // `Alphabet::new` caps characters at 0x7E, so the low 128 entries hold
-    // every valid one.
-    let lut = config.alphabet.decode_table();
-    let lut_lo = unsafe { _mm512_loadu_si512(lut.as_ptr().cast()) };
-    let lut_hi = unsafe { _mm512_loadu_si512(lut.as_ptr().add(64).cast()) };
+        // `Alphabet::new` caps characters at 0x7E, so the low 128 entries hold
+        // every valid one.
+        let lut = config.alphabet.decode_table();
+        let lut_lo = load512(window(lut, 0));
+        let lut_hi = load512(window(lut, 64));
 
-    let pack_l1 = _mm512_set1_epi16(VBMI_PACK_L1);
-    let pack_l2 = _mm512_set1_epi32(VBMI_PACK_L2);
-    let pack = unsafe { _mm512_loadu_si512(VBMI_PACK_SHUFFLE.as_ptr().cast()) };
-    let luts = DecodeLuts {
-        lut_lo,
-        lut_hi,
-        pack_l1,
-        pack_l2,
-        pack,
-        fill: _mm512_set1_epi8(config.alphabet.as_bytes()[0].cast_signed()),
-    };
+        let pack_l1 = _mm512_set1_epi16(VBMI_PACK_L1);
+        let pack_l2 = _mm512_set1_epi32(VBMI_PACK_L2);
+        let pack = load_i32x16(&VBMI_PACK_SHUFFLE);
+        let luts = DecodeLuts {
+            lut_lo,
+            lut_hi,
+            pack_l1,
+            pack_l2,
+            pack,
+            fill: _mm512_set1_epi8(config.alphabet.as_bytes()[0].cast_signed()),
+        };
 
-    // A character is bad iff the input byte (>= 0x80, which `vpermi2b`
-    // aliases) or its index (0xFF sentinel) has bit 7 set, so one OR of all
-    // inputs and indices, tested once at the end, validates everything.
-    let mut bad = _mm512_setzero_si512();
+        // A character is bad iff the input byte (>= 0x80, which `vpermi2b`
+        // aliases) or its index (0xFF sentinel) has bit 7 set, so one OR of all
+        // inputs and indices, tested once at the end, validates everything.
+        let mut bad = _mm512_setzero_si512();
 
-    macro_rules! fold_vec {
-        ($idx:expr) => {{
-            let m = _mm512_maddubs_epi16($idx, pack_l1);
-            _mm512_madd_epi16(m, pack_l2)
-        }};
-    }
-    macro_rules! pack_vec {
-        ($idx:expr) => {{ unsafe { zmm_permutexvar_epi8(pack, fold_vec!($idx)) } }};
-    }
-
-    // Four loads, four lookups, and the validity fold.
-    macro_rules! decode_quad_front {
-        () => {{
-            let v0 = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
-            let v1 = unsafe { _mm512_loadu_si512(src.add(DEC_VEC_IN).cast::<__m512i>()) };
-            let v2 = unsafe { _mm512_loadu_si512(src.add(2 * DEC_VEC_IN).cast::<__m512i>()) };
-            let v3 = unsafe { _mm512_loadu_si512(src.add(3 * DEC_VEC_IN).cast::<__m512i>()) };
-
-            let i0 = unsafe { zmm_permutex2var_epi8(lut_lo, v0, lut_hi) };
-            let i1 = unsafe { zmm_permutex2var_epi8(lut_lo, v1, lut_hi) };
-            let i2 = unsafe { zmm_permutex2var_epi8(lut_lo, v2, lut_hi) };
-            let i3 = unsafe { zmm_permutex2var_epi8(lut_lo, v3, lut_hi) };
-
-            // 0xFE is a 3-input OR.
-            let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
-            let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
-            let t2 = _mm512_ternarylogic_epi32::<0xFE>(v3, i3, t0);
-            bad = _mm512_ternarylogic_epi32::<0xFE>(bad, t1, t2);
-
-            (i0, i1, i2, i3)
-        }};
-    }
-
-    if rem >= DEC_QUAD_MIN {
-        if rem >= nontemporal_min() {
-            let stream = unsafe { decode_stream_loop(&luts, src, dst, rem) };
-            src = stream.src;
-            dst = stream.dst;
-            rem = stream.rem;
-            bad = _mm512_or_si512(bad, stream.bad);
+        macro_rules! fold_vec {
+            ($idx:expr) => {{
+                let m = _mm512_maddubs_epi16($idx, pack_l1);
+                _mm512_madd_epi16(m, pack_l2)
+            }};
+        }
+        macro_rules! pack_vec {
+            ($idx:expr) => {
+                _mm512_permutexvar_epi8(pack, fold_vec!($idx))
+            };
         }
 
-        while rem >= DEC_QUAD_MIN {
-            let (i0, i1, i2, i3) = decode_quad_front!();
+        // Four loads, four lookups, and the validity fold.
+        macro_rules! decode_quad_front {
+            () => {{
+                let v0 = load512(window(input, i));
+                let v1 = load512(window(input, i + DEC_VEC_IN));
+                let v2 = load512(window(input, i + 2 * DEC_VEC_IN));
+                let v3 = load512(window(input, i + 3 * DEC_VEC_IN));
 
-            let p0 = pack_vec!(i0);
-            let p1 = pack_vec!(i1);
-            let p2 = pack_vec!(i2);
-            let p3 = pack_vec!(i3);
+                let i0 = _mm512_permutex2var_epi8(lut_lo, v0, lut_hi);
+                let i1 = _mm512_permutex2var_epi8(lut_lo, v1, lut_hi);
+                let i2 = _mm512_permutex2var_epi8(lut_lo, v2, lut_hi);
+                let i3 = _mm512_permutex2var_epi8(lut_lo, v3, lut_hi);
 
-            // Each overhang of 16 is rewritten by the next store; only the
-            // last needs a mask.
-            unsafe { _mm512_storeu_si512(dst.cast(), p0) };
-            unsafe { _mm512_storeu_si512(dst.add(DEC_VEC_OUT).cast(), p1) };
-            unsafe { _mm512_storeu_si512(dst.add(2 * DEC_VEC_OUT).cast(), p2) };
-            unsafe { _mm512_mask_storeu_epi8(dst.add(3 * DEC_VEC_OUT).cast::<i8>(), LOW_48, p3) };
+                // 0xFE is a 3-input OR.
+                let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
+                let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
+                let t2 = _mm512_ternarylogic_epi32::<0xFE>(v3, i3, t0);
+                bad = _mm512_ternarylogic_epi32::<0xFE>(bad, t1, t2);
 
-            src = unsafe { src.add(DEC_QUAD_IN) };
-            dst = unsafe { dst.add(DEC_QUAD_OUT) };
-            rem -= DEC_QUAD_IN;
+                (i0, i1, i2, i3)
+            }};
         }
-    }
 
-    while rem >= DEC_SINGLE_MIN {
-        let v = unsafe { _mm512_loadu_si512(src.cast::<__m512i>()) };
-        let idx = unsafe { zmm_permutex2var_epi8(lut_lo, v, lut_hi) };
-        bad = _mm512_ternarylogic_epi32::<0xFE>(bad, v, idx);
-        let p = pack_vec!(idx);
-        unsafe { _mm512_mask_storeu_epi8(dst.cast::<i8>(), LOW_48, p) };
-        src = unsafe { src.add(DEC_VEC_IN) };
-        dst = unsafe { dst.add(DEC_VEC_OUT) };
-        rem -= DEC_VEC_IN;
-    }
+        if rem >= DEC_QUAD_MIN {
+            if rem >= nontemporal_min() {
+                let fence = NtFence::new();
+                let state = StreamState { i, o, rem, bad };
+                StreamState { i, o, rem, bad } =
+                    decode_stream_loop(&fence, &luts, input, dst, state);
+            }
 
-    if rem >= DEC_MASKED_MIN {
-        let take = (rem - DEC_LEAD) & !(DEC_GROUP - 1);
-        bad = _mm512_or_si512(bad, unsafe { decode_masked_step(&luts, src, dst, take) });
-        src = unsafe { src.add(take) };
-        dst = unsafe { dst.add(take / DEC_GROUP * 3) };
-    }
+            while rem >= DEC_QUAD_MIN {
+                let (i0, i1, i2, i3) = decode_quad_front!();
 
-    if _mm512_movepi8_mask(bad) != 0 {
-        return Err(Error::InvalidCharacter);
-    }
+                let p0 = pack_vec!(i0);
+                let p1 = pack_vec!(i1);
+                let p2 = pack_vec!(i2);
+                let p3 = pack_vec!(i3);
 
-    let dst_off = unsafe { dst.offset_from(dst_start) }.cast_unsigned();
-    let done = unsafe { src.offset_from(input.as_ptr()) }.cast_unsigned();
-    if input.len() - done == DEC_GROUP
-        && let Some(r) = unsafe { decode_final_group(config, src, dst, dst_slice.len() - dst_off) }
-    {
-        return r.map(|written| dst_off + written);
+                // Each overhang of 16 is rewritten by the next store; only the
+                // last needs a mask.
+                store512(window_mut(dst, o), p0);
+                store512(window_mut(dst, o + DEC_VEC_OUT), p1);
+                store512(window_mut(dst, o + 2 * DEC_VEC_OUT), p2);
+                store_masked(&mut dst[o + 3 * DEC_VEC_OUT..o + DEC_QUAD_OUT], p3);
+
+                i += DEC_QUAD_IN;
+                o += DEC_QUAD_OUT;
+                rem -= DEC_QUAD_IN;
+            }
+        }
+
+        while rem >= DEC_SINGLE_MIN {
+            let v = load512(window(input, i));
+            let idx = _mm512_permutex2var_epi8(lut_lo, v, lut_hi);
+            bad = _mm512_ternarylogic_epi32::<0xFE>(bad, v, idx);
+            store_masked(&mut dst[o..o + DEC_VEC_OUT], pack_vec!(idx));
+            i += DEC_VEC_IN;
+            o += DEC_VEC_OUT;
+            rem -= DEC_VEC_IN;
+        }
+
+        if rem >= DEC_MASKED_MIN {
+            let take = (rem - DEC_LEAD) & !(DEC_GROUP - 1);
+            let out = take / DEC_GROUP * 3;
+            let step = decode_masked_step(&luts, &input[i..i + take], &mut dst[o..o + out]);
+            bad = _mm512_or_si512(bad, step);
+            i += take;
+            o += out;
+        }
+
+        if _mm512_movepi8_mask(bad) != 0 {
+            return Err(Error::InvalidCharacter);
+        }
+
+        if input.len() - i == DEC_GROUP
+            && let Some(r) = decode_final_group(config, *window(input, i), &mut dst[o..])
+        {
+            return r.map(|written| o + written);
+        }
+        Ok(o + scalar::decode_slice(config, &input[i..], &mut dst[o..])?)
     }
-    unsafe { super::tail::decode(config, input, src, dst_slice, dst_off) }
 }
