@@ -4,10 +4,9 @@
 //! alphabets are routed to scalar by the dispatcher. The helpers below stand in
 //! for x86 primitives NEON lacks.
 
-use super::arm::{load_i8, load_i16, load_u8, load_u16, store_u8};
 use super::{window, window_mut};
-use crate::cpu::kernel;
 use crate::{Config, Error, scalar};
+use cpu_dispatch::{kernel, load, store};
 
 use core::arch::aarch64::{
     int8x16_t, int16x8_t, int32x4_t, uint8x16_t, uint16x8_t, vaddq_s8, vandq_s8, vandq_u8,
@@ -49,20 +48,20 @@ fn vmadd_s32(a: int16x8_t, b: int16x8_t) -> int32x4_t {
     vpaddq_s32(prod_lo, prod_hi)
 }
 
-kernel! { Neon =>
+kernel! { "neon" =>
     /// Encodes `input` into `dst`, which must hold its encoded length.
     pub(crate) fn encode_slice_neon(config: &Config, input: &[u8], dst: &mut [u8]) {
         let len = input.len();
         // The next load starts at `input[i]` and its output at `dst[o]`.
         let (mut i, mut o) = (0, 0);
 
-        let shuffle = load_u8(&[1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10]);
+        let shuffle = load::<uint8x16_t>(&[1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10]);
 
         // Shift-by-multiply constants for the 6-bit field extraction.
         let mul_right_shift =
-            load_u16(&[0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400]);
+            load::<uint16x8_t>(&[0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400]);
         let mul_left_shift =
-            load_u16(&[0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100]);
+            load::<uint16x8_t>(&[0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100]);
 
         let mask_lo_6bits = vdupq_n_u16(0x003F);
         let mask_hi_6bits = vdupq_n_u16(0x3F00);
@@ -78,7 +77,7 @@ kernel! { Neon =>
             (-90, -87)
         };
 
-        let lut_offsets = load_i8(&[
+        let lut_offsets = load::<int8x16_t>(&[
             0, -75, -75, -75, -75, -75, -75, -75, -75, -75, -75, sym_plus, sym_slash, 0, 0, 0,
         ]);
 
@@ -111,22 +110,22 @@ kernel! { Neon =>
         let end_12 = safe_len - safe_len % 12;
 
         while i < end_48 {
-            let v0 = encode_vec!(load_u8(window(input, i)));
-            let v1 = encode_vec!(load_u8(window(input, i + 12)));
-            let v2 = encode_vec!(load_u8(window(input, i + 24)));
-            let v3 = encode_vec!(load_u8(window(input, i + 36)));
+            let v0 = encode_vec!(load::<uint8x16_t>(window(input, i)));
+            let v1 = encode_vec!(load::<uint8x16_t>(window(input, i + 12)));
+            let v2 = encode_vec!(load::<uint8x16_t>(window(input, i + 24)));
+            let v3 = encode_vec!(load::<uint8x16_t>(window(input, i + 36)));
 
-            store_u8(window_mut(dst, o), v0);
-            store_u8(window_mut(dst, o + 16), v1);
-            store_u8(window_mut(dst, o + 32), v2);
-            store_u8(window_mut(dst, o + 48), v3);
+            store(window_mut(dst, o), v0);
+            store(window_mut(dst, o + 16), v1);
+            store(window_mut(dst, o + 32), v2);
+            store(window_mut(dst, o + 48), v3);
 
             i += 48;
             o += 64;
         }
 
         while i < end_12 {
-            store_u8(window_mut(dst, o), encode_vec!(load_u8(window(input, i))));
+            store(window_mut(dst, o), encode_vec!(load::<uint8x16_t>(window(input, i))));
             i += 12;
             o += 16;
         }
@@ -156,7 +155,8 @@ struct DecodeConstantsNeon {
 #[target_feature(enable = "neon")]
 fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
     // ASCII -> index delta by high nibble; 62 and 63 get a fixup below.
-    let lut_hi_nibble = load_i8(&[0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let lut_hi_nibble =
+        load::<int8x16_t>(&[0, 0, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let (char_62, char_63) = if config.alphabet.is_url_safe() {
         (b'-', b'_')
@@ -182,14 +182,14 @@ fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
     let range_lower_end = vdupq_n_u8(b'z');
 
     // 128-bit versions of the x86 `PACK_*` constants.
-    let pack_l1 = load_i8(&[
+    let pack_l1 = load::<int8x16_t>(&[
         0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40, 0x01, 0x40,
         0x01,
     ]);
-    let pack_l2 = load_i16(&[
+    let pack_l2 = load::<int16x8_t>(&[
         0x1000, 0x0001, 0x1000, 0x0001, 0x1000, 0x0001, 0x1000, 0x0001,
     ]);
-    let pack_shuffle = load_u8(&[
+    let pack_shuffle = load::<uint8x16_t>(&[
         2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 0xFF, 0xFF, 0xFF, 0xFF,
     ]);
 
@@ -214,7 +214,7 @@ fn decode_constants_neon(config: &Config) -> DecodeConstantsNeon {
     }
 }
 
-kernel! { Neon =>
+kernel! { "neon" =>
 /// Decodes `input` into `dst`, which must hold its
 /// [`decoded_len_estimate`](crate::Engine::decoded_len_estimate).
 pub(crate) fn decode_slice_neon(
@@ -287,7 +287,7 @@ pub(crate) fn decode_slice_neon(
             let m = vmaddubs_s16($indices, pack_l1);
             let p = vmadd_s32(m, pack_l2);
             let out = vqtbl1q_u8(vreinterpretq_u8_s32(p), pack_shuffle);
-            store_u8(window_mut(dst, $at), out);
+            store(window_mut(dst, $at), out);
         }};
     }
 
@@ -296,10 +296,10 @@ pub(crate) fn decode_slice_neon(
     let end_16 = safe_len - safe_len % 16;
 
     while i < end_64 {
-        let v0 = load_u8(window(input, i));
-        let v1 = load_u8(window(input, i + 16));
-        let v2 = load_u8(window(input, i + 32));
-        let v3 = load_u8(window(input, i + 48));
+        let v0 = load::<uint8x16_t>(window(input, i));
+        let v1 = load::<uint8x16_t>(window(input, i + 16));
+        let v2 = load::<uint8x16_t>(window(input, i + 32));
+        let v3 = load::<uint8x16_t>(window(input, i + 48));
 
         let (i0, e0) = decode_vec!(v0);
         let (i1, e1) = decode_vec!(v1);
@@ -320,7 +320,7 @@ pub(crate) fn decode_slice_neon(
     }
 
     while i < end_16 {
-        let (idx, err) = decode_vec!(load_u8(window(input, i)));
+        let (idx, err) = decode_vec!(load::<uint8x16_t>(window(input, i)));
 
         if err != 0 {
             return Err(Error::InvalidCharacter);

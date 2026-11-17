@@ -1,7 +1,7 @@
 //! AVX-512 VBMI hardware tests. Each skips on CPUs without VBMI.
 
 use super::*;
-use crate::cpu::Avx512Vbmi;
+use crate::simd::Avx512Vbmi;
 use crate::simd::testutil::{
     BCRYPT, BCRYPT_NO_PAD, BUILTINS, STD, URL, bytes, check_decode_exact, check_encode,
     check_rejects_invalid, oracle_encode,

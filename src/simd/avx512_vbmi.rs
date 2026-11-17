@@ -12,12 +12,10 @@
 //!
 //! Past the LLC both kernels are memory bound; see [`nontemporal_min`].
 
-use super::x86::{
-    NtFence, load_i32x16, load_masked, load_masked_or, load512, store_masked, store512, stream512,
-};
 use super::{window, window_mut};
-use crate::cpu::kernel;
 use crate::{Config, Error, scalar};
+use cpu_dispatch::x86::{load_masked_or512, load_masked512, store_masked512, stream512_with};
+use cpu_dispatch::{cast, kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
@@ -233,7 +231,7 @@ fn decode_final_group(
     Some(Ok(written))
 }
 
-kernel! { Avx512Vbmi =>
+kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Encodes `input` into `dst`, which must hold its encoded length.
     pub(crate) fn encode_slice_avx512_vbmi(config: &Config, input: &[u8], dst: &mut [u8]) {
         // The next step reads `input[i..]` and writes `dst[o..]`; `rem` is
@@ -241,11 +239,11 @@ kernel! { Avx512Vbmi =>
         let (mut i, mut o) = (0, 0);
         let mut rem = input.len();
 
-        let gather = load512(&VBMI_ENCODE_GATHER);
+        let gather = load(&VBMI_ENCODE_GATHER);
         let shifts = _mm512_set1_epi64(VBMI_MULTISHIFT);
 
         // `vpermb` ignores each index's top 2 bits, so they need no masking.
-        let alphabet = load512(config.alphabet.as_bytes());
+        let alphabet = load(config.alphabet.as_bytes());
 
         // 48 input bytes -> 64 characters.
         macro_rules! encode_vec {
@@ -257,25 +255,20 @@ kernel! { Avx512Vbmi =>
         }
         macro_rules! load_48 {
             ($off:expr) => {
-                load512(window(input, i + $off))
+                load(window(input, i + $off))
             };
         }
 
-        // 192 input bytes -> 256 characters.
+        // 192 input bytes from `i` -> 256 characters.
         macro_rules! encode_quad {
-            ($store:ident $(, $fence:expr)?) => {{
-                let r0 = encode_vec!(load_48!(0));
-                let r1 = encode_vec!(load_48!(ENC_VEC_IN));
-                let r2 = encode_vec!(load_48!(2 * ENC_VEC_IN));
-                let r3 = encode_vec!(load_48!(3 * ENC_VEC_IN));
-                $store($($fence,)? window_mut(dst, o), r0);
-                $store($($fence,)? window_mut(dst, o + ENC_VEC_OUT), r1);
-                $store($($fence,)? window_mut(dst, o + 2 * ENC_VEC_OUT), r2);
-                $store($($fence,)? window_mut(dst, o + 3 * ENC_VEC_OUT), r3);
-                i += ENC_QUAD_IN;
-                o += ENC_QUAD_OUT;
-                rem -= ENC_QUAD_IN;
-            }};
+            () => {
+                [
+                    encode_vec!(load_48!(0)),
+                    encode_vec!(load_48!(ENC_VEC_IN)),
+                    encode_vec!(load_48!(2 * ENC_VEC_IN)),
+                    encode_vec!(load_48!(3 * ENC_VEC_IN)),
+                ]
+            };
         }
 
         // `take`: whole groups, at most 48 bytes.
@@ -283,8 +276,8 @@ kernel! { Avx512Vbmi =>
             ($take:expr) => {{
                 let take = $take;
                 let out = take / ENC_GROUP * 4;
-                let chars = encode_vec!(load_masked(&input[i..i + take]));
-                store_masked(&mut dst[o..o + out], chars);
+                let chars = encode_vec!(load_masked512(&input[i..i + take]));
+                store_masked512(&mut dst[o..o + out], chars);
                 i += take;
                 o += out;
                 rem -= take;
@@ -297,25 +290,40 @@ kernel! { Avx512Vbmi =>
             // characters.
             let base = dst.as_ptr().addr();
             if rem >= nontemporal_min() && (base + o).is_multiple_of(4) {
-                let fence = NtFence::new();
                 let head = (ENC_VEC - ((base + o) & (ENC_VEC - 1))) & (ENC_VEC - 1);
                 if head > 0 {
                     encode_masked!(head / 4 * ENC_GROUP);
                 }
                 debug_assert!((base + o).is_multiple_of(ENC_VEC));
-                while rem >= ENC_QUAD_MIN {
-                    encode_quad!(stream512, &fence);
-                }
+                let quads = quads(rem, ENC_QUAD_MIN, ENC_QUAD_IN);
+                let out = dst[o..o + ENC_QUAD_OUT * quads].as_chunks_mut().0;
+                stream512_with(out, |stream| {
+                    for _ in 0..quads {
+                        for r in encode_quad!() {
+                            stream.push(r);
+                        }
+                        i += ENC_QUAD_IN;
+                    }
+                });
+                o += ENC_QUAD_OUT * quads;
+                rem -= ENC_QUAD_IN * quads;
             }
 
             while rem >= ENC_QUAD_MIN {
-                encode_quad!(store512);
+                let [r0, r1, r2, r3] = encode_quad!();
+                store(window_mut(dst, o), r0);
+                store(window_mut(dst, o + ENC_VEC_OUT), r1);
+                store(window_mut(dst, o + 2 * ENC_VEC_OUT), r2);
+                store(window_mut(dst, o + 3 * ENC_VEC_OUT), r3);
+                i += ENC_QUAD_IN;
+                o += ENC_QUAD_OUT;
+                rem -= ENC_QUAD_IN;
             }
         }
 
         while rem >= ENC_SINGLE_MIN {
             let r = encode_vec!(load_48!(0));
-            store512(window_mut(dst, o), r);
+            store(window_mut(dst, o), r);
             i += ENC_VEC_IN;
             o += ENC_VEC_OUT;
             rem -= ENC_VEC_IN;
@@ -352,12 +360,22 @@ struct DecodeLuts {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn decode_masked_step(luts: &DecodeLuts, src: &[u8], dst: &mut [u8]) -> __m512i {
-    let v = load_masked_or(luts.fill, src);
+    let v = load_masked_or512(luts.fill, src);
     let idx = _mm512_permutex2var_epi8(luts.lut_lo, v, luts.lut_hi);
     let m = _mm512_maddubs_epi16(idx, luts.pack_l1);
     let p = _mm512_permutexvar_epi8(luts.pack, _mm512_madd_epi16(m, luts.pack_l2));
-    store_masked(dst, p);
+    store_masked512(dst, p);
     _mm512_ternarylogic_epi32::<0xFE>(_mm512_setzero_si512(), v, idx)
+}
+
+/// How many times a quad loop of `step` runs while at least `min` is left of
+/// `rem`.
+const fn quads(rem: usize, min: usize, step: usize) -> usize {
+    if rem >= min {
+        (rem - min) / step + 1
+    } else {
+        0
+    }
 }
 
 struct StreamState {
@@ -372,7 +390,6 @@ struct StreamState {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn decode_stream_loop(
-    fence: &NtFence,
     luts: &DecodeLuts,
     input: &[u8],
     dst: &mut [u8],
@@ -403,58 +420,50 @@ fn decode_stream_loop(
     }
     debug_assert!((base + o).is_multiple_of(DEC_VEC_IN));
 
-    let pack0 = load512(&VBMI_STREAM_PACK[0]);
-    let pack1 = load512(&VBMI_STREAM_PACK[1]);
-    let pack2 = load512(&VBMI_STREAM_PACK[2]);
+    let pack0 = load(&VBMI_STREAM_PACK[0]);
+    let pack1 = load(&VBMI_STREAM_PACK[1]);
+    let pack2 = load(&VBMI_STREAM_PACK[2]);
 
-    while rem >= DEC_QUAD_MIN {
-        let v0 = load512(window(input, i));
-        let v1 = load512(window(input, i + DEC_VEC_IN));
-        let v2 = load512(window(input, i + 2 * DEC_VEC_IN));
-        let v3 = load512(window(input, i + 3 * DEC_VEC_IN));
+    // An unaligned `dst`, from a missed peel, stores plainly instead.
+    let quads = quads(rem, DEC_QUAD_MIN, DEC_QUAD_IN);
+    let out = dst[o..o + DEC_QUAD_OUT * quads].as_chunks_mut().0;
+    stream512_with(out, |stream| {
+        for _ in 0..quads {
+            let v0 = load(window(input, i));
+            let v1 = load(window(input, i + DEC_VEC_IN));
+            let v2 = load(window(input, i + 2 * DEC_VEC_IN));
+            let v3 = load(window(input, i + 3 * DEC_VEC_IN));
 
-        let i0 = _mm512_permutex2var_epi8(luts.lut_lo, v0, luts.lut_hi);
-        let i1 = _mm512_permutex2var_epi8(luts.lut_lo, v1, luts.lut_hi);
-        let i2 = _mm512_permutex2var_epi8(luts.lut_lo, v2, luts.lut_hi);
-        let i3 = _mm512_permutex2var_epi8(luts.lut_lo, v3, luts.lut_hi);
+            let i0 = _mm512_permutex2var_epi8(luts.lut_lo, v0, luts.lut_hi);
+            let i1 = _mm512_permutex2var_epi8(luts.lut_lo, v1, luts.lut_hi);
+            let i2 = _mm512_permutex2var_epi8(luts.lut_lo, v2, luts.lut_hi);
+            let i3 = _mm512_permutex2var_epi8(luts.lut_lo, v3, luts.lut_hi);
 
-        let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
-        let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
-        let t2 = _mm512_ternarylogic_epi32::<0xFE>(v3, i3, t0);
-        bad = _mm512_ternarylogic_epi32::<0xFE>(bad, t1, t2);
+            let t0 = _mm512_ternarylogic_epi32::<0xFE>(v0, i0, v1);
+            let t1 = _mm512_ternarylogic_epi32::<0xFE>(i1, v2, i2);
+            let t2 = _mm512_ternarylogic_epi32::<0xFE>(v3, i3, t0);
+            bad = _mm512_ternarylogic_epi32::<0xFE>(bad, t1, t2);
 
-        let fold = |idx| _mm512_madd_epi16(_mm512_maddubs_epi16(idx, luts.pack_l1), luts.pack_l2);
-        let f0 = fold(i0);
-        let f1 = fold(i1);
-        let f2 = fold(i2);
-        let f3 = fold(i3);
+            let fold =
+                |idx| _mm512_madd_epi16(_mm512_maddubs_epi16(idx, luts.pack_l1), luts.pack_l2);
+            let f0 = fold(i0);
+            let f1 = fold(i1);
+            let f2 = fold(i2);
+            let f3 = fold(i3);
 
-        // `stream512` re-tests alignment, so a missed peel cannot fault.
-        stream512(
-            fence,
-            window_mut(dst, o),
-            _mm512_permutex2var_epi8(f0, pack0, f1),
-        );
-        stream512(
-            fence,
-            window_mut(dst, o + DEC_VEC_IN),
-            _mm512_permutex2var_epi8(f1, pack1, f2),
-        );
-        stream512(
-            fence,
-            window_mut(dst, o + 2 * DEC_VEC_IN),
-            _mm512_permutex2var_epi8(f2, pack2, f3),
-        );
-
-        i += DEC_QUAD_IN;
-        o += DEC_QUAD_OUT;
-        rem -= DEC_QUAD_IN;
-    }
+            stream.push(_mm512_permutex2var_epi8(f0, pack0, f1));
+            stream.push(_mm512_permutex2var_epi8(f1, pack1, f2));
+            stream.push(_mm512_permutex2var_epi8(f2, pack2, f3));
+            i += DEC_QUAD_IN;
+        }
+    });
+    o += DEC_QUAD_OUT * quads;
+    rem -= DEC_QUAD_IN * quads;
 
     StreamState { i, o, rem, bad }
 }
 
-kernel! { Avx512Vbmi =>
+kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Decodes `input` into `dst`, which must hold its decoded length.
     pub(crate) fn decode_slice_avx512_vbmi(
         config: &Config,
@@ -468,12 +477,12 @@ kernel! { Avx512Vbmi =>
         // `Alphabet::new` caps characters at 0x7E, so the low 128 entries hold
         // every valid one.
         let lut = config.alphabet.decode_table();
-        let lut_lo = load512(window(lut, 0));
-        let lut_hi = load512(window(lut, 64));
+        let lut_lo = load(window(lut, 0));
+        let lut_hi = load(window(lut, 64));
 
         let pack_l1 = _mm512_set1_epi16(VBMI_PACK_L1);
         let pack_l2 = _mm512_set1_epi32(VBMI_PACK_L2);
-        let pack = load_i32x16(&VBMI_PACK_SHUFFLE);
+        let pack = cast(VBMI_PACK_SHUFFLE);
         let luts = DecodeLuts {
             lut_lo,
             lut_hi,
@@ -503,10 +512,10 @@ kernel! { Avx512Vbmi =>
         // Four loads, four lookups, and the validity fold.
         macro_rules! decode_quad_front {
             () => {{
-                let v0 = load512(window(input, i));
-                let v1 = load512(window(input, i + DEC_VEC_IN));
-                let v2 = load512(window(input, i + 2 * DEC_VEC_IN));
-                let v3 = load512(window(input, i + 3 * DEC_VEC_IN));
+                let v0 = load(window(input, i));
+                let v1 = load(window(input, i + DEC_VEC_IN));
+                let v2 = load(window(input, i + 2 * DEC_VEC_IN));
+                let v3 = load(window(input, i + 3 * DEC_VEC_IN));
 
                 let i0 = _mm512_permutex2var_epi8(lut_lo, v0, lut_hi);
                 let i1 = _mm512_permutex2var_epi8(lut_lo, v1, lut_hi);
@@ -525,10 +534,8 @@ kernel! { Avx512Vbmi =>
 
         if rem >= DEC_QUAD_MIN {
             if rem >= nontemporal_min() {
-                let fence = NtFence::new();
                 let state = StreamState { i, o, rem, bad };
-                StreamState { i, o, rem, bad } =
-                    decode_stream_loop(&fence, &luts, input, dst, state);
+                StreamState { i, o, rem, bad } = decode_stream_loop(&luts, input, dst, state);
             }
 
             while rem >= DEC_QUAD_MIN {
@@ -541,10 +548,10 @@ kernel! { Avx512Vbmi =>
 
                 // Each overhang of 16 is rewritten by the next store; only the
                 // last needs a mask.
-                store512(window_mut(dst, o), p0);
-                store512(window_mut(dst, o + DEC_VEC_OUT), p1);
-                store512(window_mut(dst, o + 2 * DEC_VEC_OUT), p2);
-                store_masked(&mut dst[o + 3 * DEC_VEC_OUT..o + DEC_QUAD_OUT], p3);
+                store(window_mut(dst, o), p0);
+                store(window_mut(dst, o + DEC_VEC_OUT), p1);
+                store(window_mut(dst, o + 2 * DEC_VEC_OUT), p2);
+                store_masked512(&mut dst[o + 3 * DEC_VEC_OUT..o + DEC_QUAD_OUT], p3);
 
                 i += DEC_QUAD_IN;
                 o += DEC_QUAD_OUT;
@@ -553,10 +560,10 @@ kernel! { Avx512Vbmi =>
         }
 
         while rem >= DEC_SINGLE_MIN {
-            let v = load512(window(input, i));
+            let v = load(window(input, i));
             let idx = _mm512_permutex2var_epi8(lut_lo, v, lut_hi);
             bad = _mm512_ternarylogic_epi32::<0xFE>(bad, v, idx);
-            store_masked(&mut dst[o..o + DEC_VEC_OUT], pack_vec!(idx));
+            store_masked512(&mut dst[o..o + DEC_VEC_OUT], pack_vec!(idx));
             i += DEC_VEC_IN;
             o += DEC_VEC_OUT;
             rem -= DEC_VEC_IN;

@@ -1,7 +1,7 @@
 //! AVX2 hardware tests. Each skips on CPUs without AVX2.
 
 use super::*;
-use crate::cpu::Avx2;
+use crate::simd::Avx2;
 use crate::simd::testutil::{
     BUILTINS, STD, URL, bytes, check_decode, check_encode, check_rejects_invalid, oracle_encode,
 };
@@ -77,14 +77,15 @@ fn avx2_non_temporal_store_matches_regular_store() {
     const INPUT_LEN: usize = ENC_ROUND_IN * ROUNDS + (ENC_VEC - ENC_ROUND_IN);
     const OUTPUT_LEN: usize = ENC_ROUND_OUT * ROUNDS;
 
-    #[target_feature(enable = "avx2")]
-    fn both(input: &[u8], regular: &mut [u8], stream: &mut [u8]) {
-        let k = encode_constants_avx2::<false>();
-        encode_wide_avx2::<false>(input, regular, &k);
-        encode_wide_avx2::<true>(input, stream, &k);
+    kernel! { "avx2" =>
+        fn both(input: &[u8], regular: &mut [u8], stream: &mut [u8]) {
+            let k = encode_constants_avx2::<false>();
+            encode_wide_avx2::<false>(input, regular, &k);
+            encode_wide_avx2::<true>(input, stream, &k);
+        }
     }
 
-    let _ = require_avx2!();
+    let avx2 = require_avx2!();
 
     let input = bytes(INPUT_LEN);
     let mut regular = vec![0u8; OUTPUT_LEN + 15];
@@ -94,11 +95,7 @@ fn avx2_non_temporal_store_matches_regular_store() {
     let regular = &mut regular[regular_at..regular_at + OUTPUT_LEN];
     let stream = &mut stream[stream_at..stream_at + OUTPUT_LEN];
 
-    #[allow(unsafe_code, reason = "enters a target-feature function")]
-    // SAFETY: AVX2 was just detected.
-    unsafe {
-        both(&input, regular, stream);
-    }
+    both(avx2, &input, regular, stream);
     assert_eq!(stream, regular);
 }
 

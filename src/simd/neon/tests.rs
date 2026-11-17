@@ -1,7 +1,7 @@
 //! NEON hardware tests.
 
 use super::*;
-use crate::cpu::Neon;
+use crate::simd::Neon;
 use crate::simd::testutil::{
     BUILTINS, STD, URL, check_decode, check_encode, check_rejects_invalid,
 };

@@ -3,11 +3,11 @@
 //! Characters are mapped arithmetically from the RFC 4648 layout, so custom
 //! alphabets are routed to scalar by the dispatcher.
 
-use super::x86::{NtFence, load_i8x32, load_i16x16, load256, store128, store256, stream256};
 use super::{window, window_mut};
-use crate::cpu::kernel;
 use crate::{Config, Error, scalar};
 use core::hint::black_box;
+use cpu_dispatch::x86::stream256_with;
+use cpu_dispatch::{cast, kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
@@ -139,27 +139,39 @@ fn encode_vec_avx2(input: __m256i, k: &EncodeConstantsAvx2) -> __m256i {
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 fn encode_wide_avx2<const NT: bool>(src: &[u8], dst: &mut [u8], k: &EncodeConstantsAvx2) {
-    const BLOCK_IN: usize = ENC_ROUND_IN * (ENC_UNROLL - 1) + ENC_VEC;
     let (blocks, _) = dst.as_chunks_mut::<{ ENC_ROUND_OUT * ENC_UNROLL }>();
-    let fence = if NT { Some(NtFence::new()) } else { None };
-
-    for (n, out) in blocks.iter_mut().enumerate() {
-        let block = window::<BLOCK_IN>(src, ENC_ROUND_IN * ENC_UNROLL * n);
-        let mut chunk = [_mm256_setzero_si256(); ENC_UNROLL];
-        for (i, slot) in chunk.iter_mut().enumerate() {
-            *slot = load256(window(block, ENC_ROUND_IN * i));
-        }
-        for (raw, out) in chunk
-            .into_iter()
-            .zip(out.as_chunks_mut::<ENC_ROUND_OUT>().0)
-        {
-            let chars = encode_vec_avx2(raw, k);
-            match &fence {
-                Some(fence) => stream256(fence, out, chars),
-                None => store256(out, chars),
+    if NT {
+        let count = blocks.len();
+        let out = blocks.as_flattened_mut().as_chunks_mut::<ENC_ROUND_OUT>().0;
+        stream256_with(out, |stream| {
+            for n in 0..count {
+                for raw in load_block(src, n) {
+                    stream.push(encode_vec_avx2(raw, k));
+                }
+            }
+        });
+    } else {
+        for (n, out) in blocks.iter_mut().enumerate() {
+            let out = out.as_chunks_mut::<ENC_ROUND_OUT>().0;
+            for (raw, out) in load_block(src, n).into_iter().zip(out) {
+                store(out, encode_vec_avx2(raw, k));
             }
         }
     }
+}
+
+/// The 32-byte loads of the wide tier's block `n`, all issued before any is
+/// encoded.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_block(src: &[u8], n: usize) -> [__m256i; ENC_UNROLL] {
+    const BLOCK_IN: usize = ENC_ROUND_IN * (ENC_UNROLL - 1) + ENC_VEC;
+    let block = window::<BLOCK_IN>(src, ENC_ROUND_IN * ENC_UNROLL * n);
+    let mut chunk = [_mm256_setzero_si256(); ENC_UNROLL];
+    for (i, slot) in chunk.iter_mut().enumerate() {
+        *slot = load(window(block, ENC_ROUND_IN * i));
+    }
+    chunk
 }
 
 #[target_feature(enable = "avx2")]
@@ -176,9 +188,9 @@ fn encode_impl_avx2<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u
         // Steady-state rounds encode the middle 24 bytes of their load; the
         // first has no 4 bytes to its left, so it permutes its load down one
         // dword instead.
-        let first = load256(window(input, 0));
+        let first = load(window(input, 0));
         let first = _mm256_permutevar8x32_epi32(first, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
-        store256(window_mut(dst, 0), encode_vec_avx2(first, &k));
+        store(window_mut(dst, 0), encode_vec_avx2(first, &k));
         i += ENC_FIRST_ADVANCE;
         o += ENC_ROUND_OUT;
 
@@ -200,8 +212,8 @@ fn encode_impl_avx2<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u
         }
 
         while remaining > 0 {
-            let chars = encode_vec_avx2(load256(window(input, i)), &k);
-            store256(window_mut(dst, o), chars);
+            let chars = encode_vec_avx2(load(window(input, i)), &k);
+            store(window_mut(dst, o), chars);
 
             i += ENC_ROUND_IN;
             o += ENC_ROUND_OUT;
@@ -215,7 +227,7 @@ fn encode_impl_avx2<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u
     scalar::encode_slice(config, &input[i..], &mut dst[o..]);
 }
 
-kernel! { Avx2 =>
+kernel! { "avx2" =>
     /// Encodes `input` into `dst`, which must hold its encoded length.
     pub(crate) fn encode_slice_avx2(config: &Config, input: &[u8], dst: &mut [u8]) {
         if config.alphabet.is_url_safe() {
@@ -320,14 +332,14 @@ fn decode_constants_avx2<const URL: bool>() -> DecodeConstantsAvx2 {
     let eq_shift = _mm256_set1_epi8(eq_shift);
 
     DecodeConstantsAvx2 {
-        lut_lo: load_i8x32(&lut_lo),
+        lut_lo: cast(lut_lo),
         lut_hi,
         lut_roll,
         eq_char,
         eq_shift,
-        pack_l1: load_i8x32(&PACK_L1),
-        pack_l2: load_i16x16(&PACK_L2),
-        pack_shuffle: load_i8x32(&PACK_SHUFFLE),
+        pack_l1: cast(PACK_L1),
+        pack_l2: cast(PACK_L2),
+        pack_shuffle: cast(PACK_SHUFFLE),
         mask_nibble: _mm256_set1_epi8(0x0F),
     }
 }
@@ -387,8 +399,8 @@ fn decode_impl_avx2<const URL: bool>(
             let out = _mm256_shuffle_epi8(p, pack_shuffle);
 
             let span = window_mut::<DEC_STORE_SPAN>(dst, $at);
-            store128(window_mut(span, 0), _mm256_castsi256_si128(out));
-            store128(
+            store(window_mut(span, 0), _mm256_castsi256_si128(out));
+            store(
                 window_mut(span, DEC_PACK_LANE_OFF),
                 _mm256_extracti128_si256::<1>(out),
             );
@@ -408,7 +420,7 @@ fn decode_impl_avx2<const URL: bool>(
     // holding all of them live runs out of registers.
     while i < aligned_len_wide {
         for j in 0..DEC_UNROLL {
-            let raw = load256(window(input, i + DEC_BLOCK_IN * j));
+            let raw = load(window(input, i + DEC_BLOCK_IN * j));
             let (indices, err) = decode_vec!(raw);
             err_acc = _mm256_or_si256(err_acc, err);
             pack_and_store!(indices, o + DEC_BLOCK_OUT * j);
@@ -419,7 +431,7 @@ fn decode_impl_avx2<const URL: bool>(
     }
 
     while i < aligned_len_32 {
-        let raw = load256(window(input, i));
+        let raw = load(window(input, i));
         let (indices, err) = decode_vec!(raw);
         err_acc = _mm256_or_si256(err_acc, err);
 
@@ -436,7 +448,7 @@ fn decode_impl_avx2<const URL: bool>(
     Ok(o + scalar::decode_slice(config, &input[i..], &mut dst[o..])?)
 }
 
-kernel! { Avx2 =>
+kernel! { "avx2" =>
     /// Decodes `input` into `dst`, which must hold its
     /// [`decoded_len_estimate`](crate::Engine::decoded_len_estimate).
     pub(crate) fn decode_slice_avx2(

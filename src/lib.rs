@@ -85,8 +85,9 @@
 //!
 //! The kernels themselves are safe code: a kernel is entered only with a
 //! token that exists where its CPU features are enabled or detected, and every
-//! vector load and store moves a whole array of exactly its width. On targets
-//! without SIMD kernels the crate is `#![forbid(unsafe_code)]`.
+//! vector load and store moves a whole array of exactly its width. The crate
+//! is `#![forbid(unsafe_code)]`: detection, kernel entry and every vector move
+//! come from [`cpu_dispatch`](https://docs.rs/cpu-dispatch).
 //!
 //! ## Safety & Verification
 //!
@@ -94,10 +95,7 @@
 //! Kani proofs, tests and fuzzing cover, and what they don't.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
-#![cfg_attr(
-    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
-    forbid(unsafe_code)
-)]
+#![forbid(unsafe_code)]
 #![forbid(elided_lifetimes_in_paths)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -110,8 +108,6 @@ mod engine;
 mod error;
 mod scalar;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-mod cpu;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd;
 
