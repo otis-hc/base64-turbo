@@ -1,11 +1,12 @@
 [package]
 name = "base64-turbo"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 license = "0BSD OR Apache-2.0"
 description = "A Base64 engine that peaks past 100 GiB/s, with Kani-proven SIMD memory accesses"
+repository = "https://tee-git.com/hacer-bark/base64-turbo"
 documentation = "https://docs.rs/base64-turbo"
 keywords = ["base64", "simd", "avx512-vbmi", "avx2", "encoding"]
 categories = ["encoding", "hardware-support", "no-std", "web-programming"]
@@ -59,7 +60,6 @@ unimplemented = "deny"
 dbg_macro = "deny"
 exit = "deny"
 redundant_pub_crate = "allow"
-cargo_common_metadata = "allow"
 
 [lints.rustdoc]
 all = { level = "deny", priority = -1 }

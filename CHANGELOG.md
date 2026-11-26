@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.6.1
 
 ### Changed
 
@@ -17,6 +17,9 @@ compatible.
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch) 0.1.1, the only
   runtime dependency, on x86 and AArch64. Its Kani proofs replace this crate's
   own; the kernels are unchanged.
+* The `repository` field links to
+  [tee-git.com/hacer-bark/base64-turbo](https://tee-git.com/hacer-bark/base64-turbo).
+* A shorter README.
 
 ## 0.6.0
 
