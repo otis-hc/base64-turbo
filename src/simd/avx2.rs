@@ -35,9 +35,13 @@ mod tests;
 /// 9 MiB-L3 Coffee Lake).
 const NT_STORE_MIN_LEN: usize = 4 << 20;
 
+/// With a cache-resident destination, streaming lost up to ~39% below ~0.6x
+/// LLC on the same machine.
+const NT_LLC_EIGHTHS: usize = 5;
+
 #[inline]
 fn nt_store_min() -> usize {
-    super::nontemporal_min(NT_STORE_MIN_LEN)
+    super::nontemporal_min(NT_STORE_MIN_LEN, NT_LLC_EIGHTHS)
 }
 
 // Unroll factors, measured on Coffee Lake. Encode enters its out-of-line wide

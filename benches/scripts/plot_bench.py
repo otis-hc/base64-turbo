@@ -1,315 +1,250 @@
 #!/usr/bin/env python3
-"""Turn raw `cargo bench` output into a throughput-vs-size chart.
+"""Render benchmark output as a throughput-vs-size chart.
 
-Encode and decode panels share one linear GiB/s axis starting at zero; payload
-size is log-scaled. No series is normalised or rescaled.
+Usage: benches/scripts/plot_bench.py benches/results/c7i-large-latest.txt \
+           --machine "AWS c7i.large · Intel Xeon Platinum 8488C"
+
+Reads raw `cargo bench` output or the `clean_bench.py` form. Encode and decode
+share one linear GiB/s axis from zero, with sizes evenly spaced; below each,
+base64-turbo's throughput over the fastest other codec at every size.
+Needs matplotlib (Debian/Ubuntu: `apt install python3-matplotlib`).
 """
 import argparse
 import math
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
+import matplotlib
 
-BENCH_RE = re.compile(
-    r"[A-Za-z0-9_]+_Performances/(Encode|Decode)/([A-Za-z0-9_]+)/(\d+)"
-)
-THRPT_RE = re.compile(
-    r"thrpt:\s*\[[\d.]+\s*[KMG]iB/s\s+([\d.]+)\s*([KMG]iB)/s\s+[\d.]+\s*[KMG]iB/s"
-)
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib import patheffects  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
 
-UNIT_TO_GIB = {"KiB": 1 / 1048576, "MiB": 1 / 1024, "GiB": 1.0}
+BENCH_RE = re.compile(r"_Performances/(Encode|Decode)/(\w+)/(\d+)")
+THRPT_RE = re.compile(r"thrpt:\s*\[\S+ \S+\s+([\d.]+) ([KMG]iB)/s")
+TO_GIB = {"KiB": 1 / 2**20, "MiB": 1 / 2**10, "GiB": 1.0}
 
-LIBRARY_ORDER = ["Turbo", "Tb64", "Simd", "Ng", "Encodify", "Std"]
-LIBRARY_LABEL = {
-    "Turbo": "base64-turbo",
-    "Tb64": "Turbo-Base64 (C)",
-    "Simd": "base64-simd",
-    "Ng": "base64-ng",
-    "Encodify": "encodify",
-    "Std": "base64",
+# Bench id -> (legend label, short tag, colour, marker). The order is the
+# validated categorical order (adjacent CVD dE >= 11.8 on white); keep it.
+LIBRARIES = {
+    "Turbo": ("base64-turbo", "turbo", "#257de0", "o"),
+    "Tb64": ("Turbo-Base64 (C)", "tb64", "#f47230", "s"),
+    "Simd": ("base64-simd", "simd", "#00b894", "D"),
+    "Ng": ("base64-ng", "ng", "#f2a600", "^"),
+    "Encodify": ("encodify", "encodify", "#ee7fac", "v"),
+    "Std": ("base64", "std", "#008a17", "X"),
 }
-# Short forms for the point labels.
-LIBRARY_TAG = {
-    "Turbo": "turbo",
-    "Tb64": "tb64",
-    "Simd": "simd",
-    "Ng": "ng",
-    "Encodify": "encodify",
-    "Std": "std",
-}
+OURS = "Turbo"
+ROOF = "Memcpy"
 
-# The copy roofline for the same buffers, drawn dashed.
-CONTROL = "Memcpy"
-CONTROL_LABEL = "memcpy (roof)"
-CONTROL_TAG = "memcpy"
-CONTROL_COLOR = "#8a8983"
-
-# The PNG is transparent, so every colour clears 3:1 contrast on both light and
-# dark backgrounds. They are too close for some colour-blind readers, which is
-# why each line also gets its own marker and a direct label.
-COLORS = {
-    "Turbo": "#256abf",  # blue
-    "Tb64": "#9085e9",  # violet
-    "Simd": "#d55181",  # magenta
-    "Ng": "#008300",  # green
-    "Encodify": "#00838a",  # teal
-    "Std": "#c98500",  # yellow
-}
-SYMBOLS = {
-    "Turbo": "circle",
-    "Tb64": "square",
-    "Simd": "diamond",
-    "Ng": "triangle-up",
-    "Encodify": "star",
-    "Std": "x",
-}
-
-THEME = {
-    "paper": "rgba(0,0,0,0)",
-    "plot": "rgba(0,0,0,0)",
-    "ink": "#767671",
-    "muted": "#8a8983",
-    "grid": "rgba(137,135,129,0.22)",
-}
-
-NICE_MULTIPLES = [1, 2, 2.5, 5, 7.5, 10]
-
-
-def nice_axis(max_value, target_ticks=8):
-    """Round (step, top) to human-friendly numbers (...10, 25, 50, 75, 100...)."""
-    if max_value <= 0:
-        return 10, 10
-    raw_step = max_value / target_ticks
-    magnitude = 10 ** math.floor(math.log10(raw_step))
-    residual = raw_step / magnitude
-    step = next(
-        (m * magnitude for m in NICE_MULTIPLES if residual <= m),
-        10 * magnitude,
-    )
-    return step, math.ceil(max_value / step) * step
-
-
-def format_size(n):
-    if n < 1024:
-        return f"{n} B"
-    if n < 1024 * 1024:
-        return f"{n // 1024} KB"
-    return f"{n // (1024 * 1024)} MB"
-
-
-def format_rate(v):
-    return f"{v:.2f}" if v < 1 else f"{v:.1f}"
+SURFACE = "#ffffff"
+INK = "#191919"
+INK_2 = "#666666"
+GRID = "#e8e8e8"
+AHEAD = "#257de0"
+BEHIND = "#ec4647"
+# Keeps a label legible where it crosses a line.
+HALO = [patheffects.withStroke(linewidth=3, foreground=SURFACE)]
 
 
 def parse(text):
-    """-> {phase: {size: {library: gib_per_s}}}"""
+    """-> {phase: {size: {library: GiB/s}}}, from criterion's median throughput."""
     data = {"Encode": {}, "Decode": {}}
     pending = None
     for line in text.splitlines():
-        m = BENCH_RE.search(line)
-        if m:
-            pending = (m.group(1), m.group(2), int(m.group(3)))
-            continue
-        m = THRPT_RE.search(line)
-        if m and pending:
-            phase, library, size = pending
-            value = float(m.group(1)) * UNIT_TO_GIB[m.group(2)]
-            data[phase].setdefault(size, {})[library] = value
+        if m := BENCH_RE.search(line):
+            pending = m.group(1), m.group(2), int(m.group(3))
+        elif pending and (m := THRPT_RE.search(line)):
+            phase, lib, size = pending
+            data[phase].setdefault(size, {})[lib] = float(m.group(1)) * TO_GIB[m.group(2)]
             pending = None
     return data
 
 
-def place_label(value, others, band, y_top):
-    """Put the label above or below its point, whichever side is less crowded.
-
-    `others` are the other measurements at the same size; a label wants clear
-    air between itself and any of them, and must stay inside the axis.
-    """
-
-    def clearance(side):
-        y = value + side * band
-        if not (band <= y <= y_top - band * 0.5):
-            return -1.0
-        return min((abs(y - o) for o in others), default=band)
-
-    return max((1, -1), key=clearance)
+def format_size(n):
+    for unit, scale in (("MiB", 2**20), ("KiB", 2**10)):
+        if n >= scale:
+            return f"{n / scale:g} {unit}"
+    return f"{n} B"
 
 
-def render(data, out_path, source=None):
-    theme = THEME
-    sizes = sorted({s for phase in data.values() for s in phase})
-    xs = [math.log2(s) for s in sizes]
-    x_lo, x_hi = xs[0], xs[-1]
-    x_pad = (x_hi - x_lo) * 0.02
+def nice_step(top, ticks=6):
+    raw = top / ticks
+    mag = 10 ** math.floor(math.log10(raw))
+    return next(m * mag for m in (1, 2, 2.5, 5, 10) if raw <= m * mag)
 
-    # One axis for both panels, so encode and decode compare directly.
-    peak = max(v for phase in data.values() for row in phase.values() for v in row.values())
-    y_step, y_top = nice_axis(peak)
 
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        subplot_titles=("Encode", "Decode"),
-        vertical_spacing=0.13,
-    )
+def style_axis(ax, sizes):
+    ax.set_facecolor(SURFACE)
+    ax.set_xticks(range(len(sizes)), [format_size(s) for s in sizes])
+    ax.set_xlim(-0.35, len(sizes) - 0.65)
+    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color("#bdbdbd")
+    ax.tick_params(colors=INK_2, labelsize=10, length=0, pad=6)
 
-    for row, phase in enumerate(("Encode", "Decode"), start=1):
-        order = [CONTROL] + LIBRARY_ORDER
-        points = {
-            lib: [
-                (math.log2(s), data[phase][s][lib])
-                for s in sizes
-                if lib in data[phase].get(s, {})
-            ]
-            for lib in order
-        }
-        points = {lib: p for lib, p in points.items() if p}
 
-        for lib, pts in points.items():
-            control = lib == CONTROL
-            fig.add_trace(
-                go.Scatter(
-                    x=[x for x, _ in pts],
-                    y=[v for _, v in pts],
-                    mode="lines" if control else "lines+markers",
-                    name=CONTROL_LABEL if control else LIBRARY_LABEL[lib],
-                    legendgroup=lib,
-                    showlegend=(row == 1),
-                    line=dict(
-                        color=CONTROL_COLOR if control else COLORS[lib],
-                        width=2,
-                        dash="dash" if control else "solid",
-                    ),
-                    marker=dict(
-                        size=8,
-                        symbol=SYMBOLS.get(lib, "circle"),
-                        color=COLORS.get(lib, CONTROL_COLOR),
-                    ),
-                ),
-                row=row,
-                col=1,
+def throughput_panel(ax, rows, sizes, y_top, step):
+    roof = [(x, rows[s][ROOF]) for x, s in enumerate(sizes) if ROOF in rows.get(s, {})]
+    if roof:
+        ax.plot(*zip(*roof), color="#9e9e9e", linewidth=1.5, dashes=(4, 3), zorder=1)
+
+    for lib, (_, _, color, marker) in LIBRARIES.items():
+        pts = [(x, rows[s][lib]) for x, s in enumerate(sizes) if lib in rows.get(s, {})]
+        if pts:
+            ours = lib == OURS
+            ax.plot(
+                *zip(*pts),
+                color=color,
+                linewidth=2.6 if ours else 1.6,
+                marker=marker,
+                markersize=8 if ours else 6.5,
+                markeredgecolor=SURFACE,
+                markeredgewidth=1.5,
+                zorder=4 if ours else 3,
             )
 
-        # Label the fastest codec at each size; memcpy is the roof, not a codec.
-        for size in sizes:
-            row_data = {
-                lib: v for lib, v in data[phase].get(size, {}).items() if lib in COLORS
-            }
-            if not row_data:
-                continue
-            lib = max(row_data, key=row_data.get)
-            value = row_data[lib]
-            others = [v for k, v in data[phase][size].items() if k != lib]
-            side = place_label(value, others, y_top * 0.055, y_top)
-            fig.add_annotation(
-                x=math.log2(size),
-                y=value,
-                text=f"{LIBRARY_TAG[lib]}&nbsp;&nbsp;<b>{format_rate(value)}</b>",
-                showarrow=False,
-                # Anchor the end labels inwards so they cannot clip the frame.
-                xanchor={sizes[0]: "left", sizes[-1]: "right"}.get(size, "center"),
-                yanchor="bottom" if side > 0 else "top",
-                yshift=side * 9,
-                font=dict(size=12, color=COLORS[lib]),
-                row=row,
-                col=1,
-            )
-
-        fig.update_yaxes(
-            range=[0, y_top],
-            dtick=y_step,
-            title=dict(text="GiB/s", font=dict(color=theme["muted"], size=13)),
-            gridcolor=theme["grid"],
-            zeroline=False,
-            showline=False,
-            tickfont=dict(color=theme["muted"], size=12),
-            automargin=True,
-            row=row,
-            col=1,
-        )
-        fig.update_xaxes(
-            tickvals=xs,
-            ticktext=[format_size(s) for s in sizes],
-            range=[x_lo - x_pad, x_hi + x_pad],
-            title=dict(
-                text="Payload size (log scale)" if row == 2 else "",
-                font=dict(color=theme["muted"], size=13),
-            ),
-            gridcolor=theme["grid"],
-            zeroline=False,
-            showline=False,
-            tickfont=dict(color=theme["muted"], size=12),
-            automargin=True,
-            row=row,
-            col=1,
+    # Name the fastest codec at each size, on whichever side has more room.
+    for x, s in enumerate(sizes):
+        codecs = {k: v for k, v in rows.get(s, {}).items() if k in LIBRARIES}
+        if not codecs:
+            continue
+        lib = max(codecs, key=codecs.get)
+        v = codecs[lib]
+        gap = y_top * 0.05
+        below = [o for o in rows[s].values() if o < v]
+        up = v + gap < y_top * 0.97
+        if up and below and v - max(below) > 2 * gap and v > y_top * 0.85:
+            up = False
+        ax.annotate(
+            f"{LIBRARIES[lib][1]} {v:.1f}" if v >= 1 else f"{LIBRARIES[lib][1]} {v:.2f}",
+            (x, v),
+            xytext=(0, 9 if up else -9),
+            textcoords="offset points",
+            ha="center",
+            va="bottom" if up else "top",
+            fontsize=9.5,
+            color=INK,
+            fontweight="bold" if lib == OURS else "normal",
+            path_effects=HALO,
+            zorder=5,
         )
 
-    caption = (
-        f"Criterion median throughput, higher is better. Linear GiB/s axis, "
-        f"constant {y_step:g} GiB/s per step, shared by both panels; no per-series scaling."
-    )
-    if source:
-        caption += f"  ·  {source}"
-    fig.add_annotation(
-        text=caption,
-        xref="paper",
-        yref="paper",
-        x=0,
-        y=-0.085,
-        showarrow=False,
-        xanchor="left",
-        font=dict(size=12, color=theme["muted"]),
-    )
+    ax.set_ylim(0, y_top)
+    ax.set_yticks([i * step for i in range(round(y_top / step) + 1)])
+    ax.set_ylabel("GiB/s", color=INK_2, fontsize=10)
 
-    fig.update_layout(
-        width=1180,
-        height=950,
-        paper_bgcolor=theme["paper"],
-        plot_bgcolor=theme["plot"],
-        font=dict(family="Arial, Helvetica, sans-serif", color=theme["ink"], size=14),
-        legend=dict(
-            orientation="h",
-            yanchor="top",
-            y=1.10,
-            xanchor="center",
-            x=0.5,
-            font=dict(size=13),
-            itemsizing="constant",
-        ),
-        margin=dict(l=20, r=45, t=105, b=75, autoexpand=True),
+
+def ratios(rows, sizes):
+    """-> [(x, base64-turbo / fastest other codec, that codec's tag)]"""
+    out = []
+    for x, s in enumerate(sizes):
+        row = rows.get(s, {})
+        rivals = {k: v for k, v in row.items() if k in LIBRARIES and k != OURS}
+        if OURS in row and rivals:
+            rival = max(rivals, key=rivals.get)
+            out.append((x, row[OURS] / rivals[rival], LIBRARIES[rival][1]))
+    return out
+
+
+def ratio_panel(ax, bars, limits):
+    """Each ratio as a bar from 1x."""
+    if not bars:
+        ax.set_visible(False)
+        return
+
+    for x, r, rival in bars:
+        ax.bar(x, r - 1, bottom=1, width=0.5, color=AHEAD if r >= 1 else BEHIND, zorder=3)
+        pct = round((r - 1) * 100)
+        ax.annotate(
+            f"{pct:+d}%\nvs {rival}".replace("-", "\u2212") if pct else f"±0%\nvs {rival}",
+            (x, r),
+            xytext=(0, 4 if r >= 1 else -4),
+            textcoords="offset points",
+            ha="center",
+            va="bottom" if r >= 1 else "top",
+            fontsize=9,
+            color=INK,
+        )
+    ax.axhline(1, color="#9e9e9e", linewidth=1, zorder=2)
+    ax.set_ylim(*limits)
+    ax.yaxis.set_major_formatter(lambda y, _: f"{y:g}×")
+    ax.set_ylabel("vs fastest other", color=INK_2, fontsize=10)
+
+
+def render(data, out, machine):
+    sizes = sorted({s for rows in data.values() for s in rows})
+    peak = max(v for rows in data.values() for row in rows.values() for v in row.values())
+    step = nice_step(peak)
+    y_top = math.ceil(peak * 1.08 / step) * step
+
+    plt.rcParams["font.family"] = ["DejaVu Sans", "Liberation Sans", "sans-serif"]
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(14, 8.4),
+        gridspec_kw={"height_ratios": [3, 1.05], "hspace": 0.32, "wspace": 0.1},
+        sharey="row",
+        facecolor=SURFACE,
     )
+    bars = {phase: ratios(data[phase], sizes) for phase in data}
+    rs = [r for b in bars.values() for _, r, _ in b] or [1]
+    pad = (max(rs + [1]) - min(rs + [1])) * 0.45 + 0.05
+    limits = (min(rs + [1]) - pad, max(rs + [1]) + pad)
+    for col, phase in enumerate(("Encode", "Decode")):
+        top, bottom = axes[:, col]
+        style_axis(top, sizes)
+        style_axis(bottom, sizes)
+        throughput_panel(top, data[phase], sizes, y_top, step)
+        ratio_panel(bottom, bars[phase], limits)
+        top.set_title(phase, loc="left", fontsize=14, color=INK, fontweight="bold", pad=10)
+        if col:
+            top.set_ylabel("")
+            bottom.set_ylabel("")
+            top.tick_params(labelleft=False)
+            bottom.tick_params(labelleft=False)
 
-    for annotation in fig["layout"]["annotations"][:2]:
-        annotation["font"] = dict(size=17, color=theme["ink"])
-        annotation["x"] = 0
-        annotation["xanchor"] = "left"
+    fig.text(0.06, 0.965, "Base64 throughput by payload size", fontsize=18,
+             fontweight="bold", color=INK)
+    fig.text(0.06, 0.93, f"{machine}  ·  criterion median, higher is better",
+             fontsize=11, color=INK_2)
 
-    fig.write_image(out_path, scale=2)
+    handles = [
+        Line2D([], [], color=c, marker=m, linewidth=2, markersize=7,
+               markeredgecolor=SURFACE, label=label)
+        for label, _, c, m in LIBRARIES.values()
+    ] + [Line2D([], [], color="#9e9e9e", linewidth=1.5, dashes=(4, 3), label="memcpy (roof)")]
+    fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.055, 0.915),
+               ncol=len(handles), frameon=False, fontsize=10, labelcolor=INK,
+               handlelength=2.2, columnspacing=1.6)
+
+    fig.subplots_adjust(left=0.06, right=0.97, top=0.81, bottom=0.07)
+    fig.savefig(out, dpi=150, facecolor=SURFACE)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "input", nargs="?", type=Path, help="raw `cargo bench` output (default: stdin)"
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=Path(__file__).resolve().parent.parent / "results" / "throughput.png",
-    )
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("input", type=Path, help="raw or cleaned `cargo bench` output")
+    parser.add_argument("--machine", help="subtitle naming the host (default: file name)")
+    parser.add_argument("--out", type=Path,
+                        help="PNG path (default: benches/imgs/<machine>-<date>.png)")
     args = parser.parse_args()
 
-    text = args.input.read_text() if args.input else sys.stdin.read()
-    data = parse(text)
+    data = parse(args.input.read_text())
     if not data["Encode"] and not data["Decode"]:
         sys.exit("No benchmark lines found in input.")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    render(data, args.out, source=args.input.name if args.input else None)
-    print(f"wrote {args.out}")
+    stem = args.input.stem.removesuffix("-latest")
+    out = args.out or Path(__file__).resolve().parents[1] / "imgs" / f"{stem}-{date.today()}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    render(data, out, args.machine or stem)
+    print(f"wrote {out}")
 
 
 if __name__ == "__main__":

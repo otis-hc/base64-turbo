@@ -40,27 +40,16 @@ fn window_mut<const N: usize>(s: &mut [u8], at: usize) -> &mut [u8; N] {
     w
 }
 
-// Streaming stores pay once the working set no longer fits in cache. Measured
-// on Zen 5 (8 MiB L3): with a cache-resident destination they lose up to ~39%
-// below ~0.6x LLC and win above it; a cold destination wins at every size.
-// The gate sits where the resident case turns.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const NONTEMPORAL_LLC_RATIO: usize = 5;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const NONTEMPORAL_LLC_DIV: usize = 8;
-
-/// Input length from which a kernel may use non-temporal stores: 5/8 of the
-/// last-level cache, never below `floor`.
+/// Input length from which a kernel may use non-temporal stores:
+/// `llc_eighths`/8 of the last-level cache, never below `floor`.
 ///
 /// `floor` carries each kernel's own preconditions (proofs, tests), so scaling
 /// may raise the gate but never lower it.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
-fn nontemporal_min(floor: usize) -> usize {
+fn nontemporal_min(floor: usize, llc_eighths: usize) -> usize {
     let Some(llc) = cpu_dispatch::x86::llc_bytes() else {
         return floor;
     };
-    (llc / NONTEMPORAL_LLC_DIV)
-        .saturating_mul(NONTEMPORAL_LLC_RATIO)
-        .max(floor)
+    (llc / 8).saturating_mul(llc_eighths).max(floor)
 }

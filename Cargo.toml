@@ -10,7 +10,7 @@ repository = "https://tee-git.com/hacer-bark/base64-turbo"
 documentation = "https://docs.rs/base64-turbo"
 keywords = ["base64", "simd", "avx512-vbmi", "avx2", "encoding"]
 categories = ["encoding", "hardware-support", "no-std", "web-programming"]
-include = ["/src", "/LICENSE-*", "/README.md"]
+include = ["/src", "/tests", "/LICENSE-*", "/README.md"]
 
 # `benches/tb64-sys` is a dev-only member so it shares this target dir and lock file.
 # `fuzz` stays outside, as cargo-fuzz expects.

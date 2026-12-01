@@ -40,18 +40,20 @@ fn hw_avx512_vbmi_length_sweep() {
 }
 
 /// Every non-alphabet byte at the edges of each tier. 300 bytes encode to
-/// 400 characters: one quad, two singles, a masked step of 12, then the
-/// inline final group.
+/// 400 characters: one quad, one single, a masked step of 64, then a tail of
+/// 16. 15000 bytes take the alignment peel and the pipelined quad loop.
 #[test]
 fn hw_avx512_vbmi_decode_rejects_invalid_in_every_tier() {
     let vbmi = require_vbmi!();
     for config in [STD, URL, BCRYPT] {
+        let decode = |c: &Config, i: &[u8], d: &mut [u8]| decode_slice_avx512_vbmi(vbmi, c, i, d);
         check_rejects_invalid(
             &config,
-            |c, i, d| decode_slice_avx512_vbmi(vbmi, c, i, d),
+            decode,
             300,
-            &[0, 255, 256, 319, 320, 383, 384, 395, 396, 399],
+            &[0, 255, 256, 319, 320, 383, 384, 399],
         );
+        check_rejects_invalid(&config, decode, 15_000, &[0, 10_000, 19_999]);
     }
 }
 
@@ -85,6 +87,45 @@ fn hw_avx512_vbmi_stream_tier_at_runtime_threshold() {
             let n = decode_slice_avx512_vbmi(vbmi, &STD, encoded.as_bytes(), &mut out[off..]);
             assert_eq!(n, Ok(plain.len()), "decode length {len}, dst+{off}");
             assert_eq!(&out[off..], plain, "decode {len}, dst+{off}");
+        }
+    }
+}
+
+/// Both alignment peels at every destination offset; for decode, on both sides
+/// of the plain quad loop's upper gate.
+#[test]
+fn hw_avx512_vbmi_align_peel_every_offset() {
+    use rand::RngExt;
+
+    let vbmi = require_vbmi!();
+    let mut rng = rand::rng();
+
+    let input = bytes(ENC_ALIGN_MIN + rng.random_range(0..ENC_QUAD_IN));
+    let expected = oracle_encode(&STD, &input);
+    for off in 0..64 {
+        let mut dst = vec![0u8; expected.len() + off];
+        encode_slice_avx512_vbmi(vbmi, &STD, &input, &mut dst[off..]);
+        assert_eq!(
+            &dst[off..],
+            expected.as_bytes(),
+            "encode {}, dst+{off}",
+            input.len()
+        );
+    }
+
+    for chars in [
+        DEC_ALIGN_MIN,
+        DEC_PLAIN_LOOP.end - 4,
+        DEC_PLAIN_LOOP.end + 300,
+    ] {
+        let mut plain = vec![0u8; chars / 4 * 3 - rng.random_range(0..3)];
+        rng.fill(&mut plain[..]);
+        let encoded = oracle_encode(&STD, &plain);
+        for off in 0..64 {
+            let mut out = vec![0u8; plain.len() + off];
+            let n = decode_slice_avx512_vbmi(vbmi, &STD, encoded.as_bytes(), &mut out[off..]);
+            assert_eq!(n, Ok(plain.len()), "decode {chars} chars, dst+{off}");
+            assert_eq!(&out[off..], plain, "decode {chars} chars, dst+{off}");
         }
     }
 }

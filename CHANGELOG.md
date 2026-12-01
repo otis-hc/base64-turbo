@@ -8,6 +8,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## Unreleased
+
+### Changed
+
+* Faster AVX-512 VBMI kernels, tuned on Zen 5 (EPYC 9R45, `c8a.large`):
+  * The final partial group stays in the vector path: encode blends in the
+    `=` padding, decode stops at it and checks the dropped bits by mask. A
+    short input is one masked step, and valid input never enters the scalar
+    kernel.
+  * Decode packs each quad of vectors into three whole 64-byte stores with
+    `vpermi2b`. From 4 Ki to 16 Ki characters it runs a plain quad loop;
+    elsewhere it loads the next quad before storing the current one.
+  * Both directions align `dst` to 64 bytes from 1 KiB (encode) or 4 KiB of
+    characters (decode) with independent vector steps whose overhang the
+    next stores rewrite, and hint their input four quads ahead between the
+    L2 and L3 sizes.
+  * Inputs of up to 48 bytes (encode) or 64 characters (decode) skip the
+    bulk tiers' stack frame.
+  * Non-temporal stores start at 3x the reported LLC instead of 5/8x, which
+    lost up to ~30% at 10 MiB with a cache-resident destination. The AVX2
+    tier keeps 5/8x.
+* The published package includes the integration tests in `tests/`.
+* `benches/scripts/plot_bench.py` renders with matplotlib instead of plotly
+  and kaleido, so it no longer needs a headless Chrome. Encode and decode sit
+  side by side over evenly spaced sizes, each above a panel of base64-turbo's
+  margin over the fastest other codec. Charts go to `benches/imgs/`.
+* `c8a.large` and `c7i.large` results re-measured; the `c7i.large` run now
+  includes `encodify`.
+
+<img alt="Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)" src="https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c8a-large-2026-12-01.png?raw=true">
+
+<img alt="Base64 throughput by payload size on AWS c7i.large (Intel Xeon Platinum 8488C)" src="https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c7i-large-2026-12-01.png?raw=true">
+
 ## 0.6.1
 
 ### Changed

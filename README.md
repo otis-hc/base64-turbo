@@ -75,27 +75,29 @@ scalar for custom alphabets.
 `cargo bench` ([criterion.rs](https://github.com/bheisler/criterion.rs)), every library on
 the same core. Encode / decode at **64 KiB**, in GiB/s:
 
-| Library | Lang | Verified `unsafe` | `c8a.large` | `c7i.large` ‡ |
+| Library | Lang | Verified `unsafe` | `c8a.large` | `c7i.large` |
 | :--- | :---: | :--- | ---: | ---: |
-| **base64-turbo** | Rust | Kani + Fuzz | **81.9** / 107.8 | **25.7** / 36.9 |
-| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | 80.5 / **111.5** | 18.2 / **38.5** |
-| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 49.8 / 10.7 | 17.4 / 0.4 |
-| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 30.3 / 33.8 | — |
-| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.6 / 26.5 | 8.9 / 13.7 |
-| [base64-simd](https://crates.io/crates/base64-simd) | Rust | none published | 14.7 / 14.7 | 9.2 / 9.1 |
+| **base64-turbo** | Rust | Kani + Fuzz | 80.0 / **107.5** | **27.7** / **41.6** |
+| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | **80.2** / 107.1 | 18.5 / 39.1 |
+| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 49.5 / 10.6 | 18.3 / 5.3 |
+| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 29.9 / 33.4 | 18.2 / 21.5 |
+| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.5 / 27.6 | 9.2 / 14.1 |
+| [base64-simd](https://crates.io/crates/base64-simd) | Rust | none published | 14.6 / 14.5 | 9.5 / 9.3 |
 
 <sub>`c8a.large`: AMD EPYC 9R45 (Zen 5). `c7i.large`: Intel Xeon Platinum 8488C (Sapphire
 Rapids).</sub>
 
-* **Peak:** 104.0 GiB/s encode (4 KiB), 107.8 GiB/s decode (64 KiB) on `c8a`. At 32 B,
-  latency is ~6.2 ns to encode and ~8.5 ns to decode.
-* **Turbo-Base64** is the one to beat. We lead encode from 4 KiB to 1 MiB, and it leads
-  decode from 512 B up. In DRAM (10 MB), it leads both by 20–30%.
+* **Peak:** 109.3 GiB/s encode, 126.2 GiB/s decode (both 4 KiB) on `c8a`. At 32 B,
+  latency is ~3.8 ns to encode and ~5.5 ns to decode.
+* **Turbo-Base64** is the one to beat. We lead encode by 16–36% at 32 B, 512 B, 4 KiB,
+  1 MiB and 10 MB, and decode by ~14% at 1 MiB. It leads decode at 512 B and 4 KiB by
+  4–13%. At 64 KiB, 512 KiB and 10 MB decode, and 64 KiB and 512 KiB encode, the two
+  trade places within run-to-run noise (±3%).
 * **`base64`** is the only other crate with verification beyond fuzzing (MIRI), and runs
   at a quarter to a sixth of the speed.
 
 † Built from upstream with its own per-kernel flags; the C-side harness is ours, so take its
-margins as approximate. ‡ Earlier run, before `encodify` was added.
+margins as approximate.
 
 <details>
 <summary>Reproducing</summary>
@@ -116,7 +118,8 @@ BENCH_TARGET=all cargo bench
 ```
 
 `BENCH_TARGET` takes a comma-separated list of `turbo` (default), `std`, `simd`, `ng`,
-`encodify`, `tb64`, `memcpy` (roofline), or `all`. Raw results are in `benches/results/`.
+`encodify`, `tb64`, `memcpy` (roofline), or `all`. Raw results are in `benches/results/`;
+`benches/scripts/plot_bench.py` charts one into `benches/imgs/` (needs matplotlib).
 
 </details>
 
