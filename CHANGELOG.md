@@ -37,9 +37,9 @@ compatible.
 * `c8a.large` and `c7i.large` results re-measured; the `c7i.large` run now
   includes `encodify`.
 
-![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c8a-large-2026-12-01.png?raw=true)
+[![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](benches/imgs/c8a-large-2026-12-01.png)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c8a-large-2026-12-01.png?raw=true)
 
-![Base64 throughput by payload size on AWS c7i.large (Intel Xeon Platinum 8488C)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c7i-large-2026-12-01.png?raw=true)
+[![Base64 throughput by payload size on AWS c7i.large (Intel Xeon Platinum 8488C)](benches/imgs/c7i-large-2026-12-01.png)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c7i-large-2026-12-01.png?raw=true)
 
 ## 0.6.1
 
