@@ -29,6 +29,17 @@ compatible.
   * Non-temporal stores start at 3x the reported LLC instead of 5/8x, which
     lost up to ~30% at 10 MiB with a cache-resident destination. The AVX2
     tier keeps 5/8x.
+* NEON kernels rewritten and tuned on Neoverse V2 (Graviton4, `c8g.large`):
+  roughly 2.3x faster encode and 2.5x faster decode, ahead of Turbo-Base64
+  by ~20% both ways at 4–64 KiB.
+  * Characters are translated with `tbl` lookups into the alphabet's own
+    tables, so custom alphabets now run on NEON too. Decode needs every
+    character in `+`..=`z` and falls back to scalar otherwise.
+  * Decode packs 64 characters in registers (`uzp`, `sli`, `tbl3`) into three
+    whole 16-byte stores, and checks for invalid characters once, after the
+    vector loop.
+  * All memory traffic is single 16-byte vectors; on V2 the multi-register
+    `ld4`/`st3`/`st4` forms cost more than shuffling in registers.
 * The published package includes the integration tests in `tests/`.
 * `benches/scripts/plot_bench.py` renders with matplotlib instead of plotly
   and kaleido, so it no longer needs a headless Chrome. Encode and decode sit

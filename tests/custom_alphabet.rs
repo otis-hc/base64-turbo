@@ -19,9 +19,18 @@ static BCRYPT: Alphabet = match Alphabet::new(BCRYPT_CHARS) {
 static BCRYPT_PAD: Engine = Engine::custom(&BCRYPT, true);
 static BCRYPT_NO_PAD: Engine = Engine::custom(&BCRYPT, false);
 
-fn oracle(padding: bool) -> base64::engine::GeneralPurpose {
-    let alphabet =
-        base64::alphabet::Alphabet::new(core::str::from_utf8(BCRYPT_CHARS).unwrap()).unwrap();
+/// Reaches past `+`..=`z` at both ends, so NEON decodes it in scalar.
+const WIDE_CHARS: &[u8; 64] = b"!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~";
+
+static WIDE: Alphabet = match Alphabet::new(WIDE_CHARS) {
+    Some(a) => a,
+    None => unreachable!(),
+};
+
+static WIDE_PAD: Engine = Engine::custom(&WIDE, true);
+
+fn oracle(chars: &[u8; 64], padding: bool) -> base64::engine::GeneralPurpose {
+    let alphabet = base64::alphabet::Alphabet::new(core::str::from_utf8(chars).unwrap()).unwrap();
     let config = base64::engine::GeneralPurposeConfig::new()
         .with_encode_padding(padding)
         .with_decode_padding_mode(if padding {
@@ -66,8 +75,12 @@ fn lengths() -> Vec<usize> {
 
 #[test]
 fn custom_alphabet_matches_oracle() {
-    for &(engine, padding) in &[(BCRYPT_PAD, true), (BCRYPT_NO_PAD, false)] {
-        let reference = oracle(padding);
+    for &(engine, chars, padding) in &[
+        (BCRYPT_PAD, BCRYPT_CHARS, true),
+        (BCRYPT_NO_PAD, BCRYPT_CHARS, false),
+        (WIDE_PAD, WIDE_CHARS, true),
+    ] {
+        let reference = oracle(chars, padding);
         for len in lengths() {
             let input = random_bytes(len);
             let encoded = encode(&engine, &input);

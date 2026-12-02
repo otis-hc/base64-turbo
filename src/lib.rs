@@ -53,8 +53,8 @@
 //! # }
 //! ```
 //!
-//! Scalar and AVX-512 VBMI run custom alphabets at full speed; AVX2 and NEON
-//! fall back to scalar for them. See [`Engine::custom`].
+//! Scalar, AVX-512 VBMI and NEON run custom alphabets at full speed; AVX2
+//! falls back to scalar for them. See [`Engine::custom`].
 //!
 //! ## Padding
 //!

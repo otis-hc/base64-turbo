@@ -3,7 +3,7 @@
 use super::*;
 use crate::simd::Neon;
 use crate::simd::testutil::{
-    BUILTINS, STD, URL, check_decode, check_encode, check_rejects_invalid,
+    BCRYPT, BCRYPT_NO_PAD, BUILTINS, STD, URL, check_decode, check_encode, check_rejects_invalid,
 };
 
 fn neon() -> Neon {
@@ -12,7 +12,7 @@ fn neon() -> Neon {
 
 #[test]
 fn neon_length_sweep() {
-    for config in BUILTINS {
+    for config in BUILTINS.into_iter().chain([BCRYPT, BCRYPT_NO_PAD]) {
         for len in (0..=400).chain([1_000, 10_000, 100_003]) {
             check_encode(&config, |c, i, d| encode_slice_neon(neon(), c, i, d), len);
             check_decode(&config, |c, i, d| decode_slice_neon(neon(), c, i, d), len);
@@ -24,7 +24,7 @@ fn neon_length_sweep() {
 /// 936 characters: 14 quads, two singles, then an 8-character scalar tail.
 #[test]
 fn neon_decode_rejects_invalid_in_every_tier() {
-    for config in [STD, URL] {
+    for config in [STD, URL, BCRYPT] {
         check_rejects_invalid(
             &config,
             |c, i, d| decode_slice_neon(neon(), c, i, d),

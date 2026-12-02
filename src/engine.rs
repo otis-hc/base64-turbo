@@ -91,10 +91,11 @@ impl Engine {
     ///
     /// # Performance
     ///
-    /// The scalar and AVX-512 VBMI kernels are table-driven and run a custom
-    /// alphabet at full speed. AVX2 and NEON derive characters arithmetically
-    /// from the RFC 4648 layout, so on those targets a custom alphabet falls
-    /// back to scalar. An alphabet equal to a built-in one keeps every kernel.
+    /// The scalar, AVX-512 VBMI and NEON kernels are table-driven and run a
+    /// custom alphabet at full speed; NEON decodes it only if every character
+    /// lies in `+`..=`z`. AVX2 derives characters arithmetically from the
+    /// RFC 4648 layout, so there a custom alphabet falls back to scalar. An
+    /// alphabet equal to a built-in one keeps every kernel.
     ///
     /// # Examples
     ///
@@ -300,7 +301,7 @@ impl Engine {
     #[inline]
     fn encode_dispatch(self, input: &[u8], dst: &mut [u8]) {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
-        let (len, arithmetic) = (input.len(), self.config.alphabet.has_arithmetic_kernels());
+        let len = input.len();
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -312,7 +313,7 @@ impl Engine {
             // Below 48 bytes AVX2 runs one vector round plus most of the scalar
             // work, and loses to plain scalar.
             if len >= 48
-                && arithmetic
+                && self.config.alphabet.has_arithmetic_kernels()
                 && let Some(avx2) = simd::Avx2::get()
             {
                 return simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
@@ -321,7 +322,6 @@ impl Engine {
 
         #[cfg(target_arch = "aarch64")]
         if len >= 16
-            && arithmetic
             && let Some(neon) = simd::Neon::get()
         {
             return simd::neon::encode_slice_neon(neon, &self.config, input, dst);
@@ -336,7 +336,7 @@ impl Engine {
             return scalar::decode_slice_forgiving(&self.config, input, dst);
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
-        let (len, arithmetic) = (input.len(), self.config.alphabet.has_arithmetic_kernels());
+        let len = input.len();
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -348,7 +348,7 @@ impl Engine {
                 return simd::avx512_vbmi::decode_slice_avx512_vbmi(vbmi, &self.config, input, dst);
             }
             if len >= 36
-                && arithmetic
+                && self.config.alphabet.has_arithmetic_kernels()
                 && let Some(avx2) = simd::Avx2::get()
             {
                 return simd::avx2::decode_slice_avx2(avx2, &self.config, input, dst);
@@ -358,7 +358,7 @@ impl Engine {
         // One 16-character block plus the 5-character read-ahead margin.
         #[cfg(target_arch = "aarch64")]
         if len >= 21
-            && arithmetic
+            && self.config.alphabet.neon_decodes()
             && let Some(neon) = simd::Neon::get()
         {
             return simd::neon::decode_slice_neon(neon, &self.config, input, dst);
@@ -502,8 +502,7 @@ impl Engine {
         None
     }
 
-    /// Encodes with the NEON kernel directly. Custom alphabets fall back to
-    /// scalar.
+    /// Encodes with the NEON kernel directly.
     ///
     /// Returns `None`, writing nothing, where the target disables NEON
     /// (`aarch64-unknown-none-softfloat`).
@@ -515,18 +514,14 @@ impl Engine {
     #[must_use]
     pub fn encode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         if let Some(neon) = simd::Neon::get() {
-            if self.config.alphabet.has_arithmetic_kernels() {
-                simd::neon::encode_slice_neon(neon, &self.config, input, dst);
-            } else {
-                scalar::encode_slice(&self.config, input, dst);
-            }
+            simd::neon::encode_slice_neon(neon, &self.config, input, dst);
             return Some(());
         }
         None
     }
 
-    /// Decodes with the NEON kernel directly. Custom alphabets and
-    /// pad-indifferent engines fall back to scalar.
+    /// Decodes with the NEON kernel directly. Pad-indifferent engines, and
+    /// custom alphabets with a character outside `+`..=`z`, fall back to scalar.
     ///
     /// Returns `None`, writing nothing, where the target disables NEON
     /// (`aarch64-unknown-none-softfloat`).
@@ -542,7 +537,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_arch = "aarch64"))]
     pub fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         if let Some(neon) = simd::Neon::get() {
-            if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            if self.decode_padding_indifferent || !self.config.alphabet.neon_decodes() {
                 return Some(self.decode_scalar_any(input, dst));
             }
             return Some(simd::neon::decode_slice_neon(

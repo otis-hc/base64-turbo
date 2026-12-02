@@ -66,9 +66,9 @@ assert_eq!(ENGINE.encode(b"hello"), "YETqZE6");
 assert_eq!(ENGINE.decode("YETqZE6").unwrap(), b"hello");
 ```
 
-Custom alphabets run at full speed on the scalar and VBMI kernels, which are table
-lookups. AVX2 and NEON compute the RFC 4648 layout arithmetically, so they fall back to
-scalar for custom alphabets.
+Custom alphabets run at full speed on the scalar, VBMI and NEON kernels, which are table
+lookups; NEON decodes them when every character lies in `+`..=`z`. AVX2 computes the
+RFC 4648 layout arithmetically, so it falls back to scalar for custom alphabets.
 
 ## Benchmarks
 

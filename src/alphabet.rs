@@ -8,8 +8,8 @@ const STANDARD_CHARS: &[u8; 64] =
 const URL_SAFE_CHARS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// AVX2 and NEON map characters arithmetically from the RFC 4648 layout, so
-/// they can only serve the two built-in kinds.
+/// AVX2 maps characters arithmetically from the RFC 4648 layout, so it can
+/// only serve the two built-in kinds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Standard,
@@ -38,6 +38,18 @@ const fn decode_shift_table(chars: &[u8; 64], shift: u32) -> [u32; 256] {
         i += 1;
     }
     table
+}
+
+#[cfg(target_arch = "aarch64")]
+const fn all_within(chars: &[u8; 64], range: &core::ops::Range<u8>) -> bool {
+    let mut i = 0;
+    while i < 64 {
+        if chars[i] < range.start || chars[i] >= range.end {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 const fn same_chars(a: &[u8; 64], b: &[u8; 64]) -> bool {
@@ -85,6 +97,8 @@ pub struct Alphabet {
     decode: [u8; 256],
     pairs: [u16; 4096],
     shifted: [[u32; 256]; 4],
+    #[cfg(target_arch = "aarch64")]
+    neon_decodes: bool,
 }
 
 impl Alphabet {
@@ -117,6 +131,8 @@ impl Alphabet {
                 decode_shift_table(chars, 6),
                 decode_shift_table(chars, 0),
             ],
+            #[cfg(target_arch = "aarch64")]
+            neon_decodes: all_within(chars, &crate::simd::neon::DECODE_WINDOW),
         }
     }
 
@@ -181,17 +197,24 @@ impl Alphabet {
         &self.shifted
     }
 
-    /// Whether the AVX2 and NEON kernels can serve this alphabet.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    /// Whether the AVX2 kernels can serve this alphabet.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[inline]
     pub(crate) const fn has_arithmetic_kernels(&self) -> bool {
         !matches!(self.kind, Kind::Custom)
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[inline]
     pub(crate) const fn is_url_safe(&self) -> bool {
         matches!(self.kind, Kind::UrlSafe)
+    }
+
+    /// Whether the NEON decoder can serve this alphabet.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(crate) const fn neon_decodes(&self) -> bool {
+        self.neon_decodes
     }
 }
 
