@@ -69,7 +69,7 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | Yes | `String`/`Vec` APIs. The slice APIs and every SIMD kernel work without it. |
-//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled per architecture; each returns `None` where the CPU lacks it. |
+//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled where the target has SSE2 or NEON; each returns `None` where the CPU lacks it. |
 //!
 //! ## Selecting a Backend
 //!
@@ -108,7 +108,10 @@ mod engine;
 mod error;
 mod scalar;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_feature = "sse2",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 mod simd;
 
 pub use alphabet::Alphabet;

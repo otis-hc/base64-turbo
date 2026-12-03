@@ -16,7 +16,10 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "base64-turbo"
-version = "0.6.0"
+version = "0.6.2"
+dependencies = [
+ "cpu-dispatch",
+]
 
 [[package]]
 name = "base64-turbo-fuzz"
@@ -44,6 +47,12 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "cpu-dispatch"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacabce4f77ae93ab2c7775fc0bfbdc7acd6e9121eced826d813c0c9116da85b"
 
 [[package]]
 name = "find-msvc-tools"

@@ -120,7 +120,13 @@ fn standard_chars_via_custom_api_match_builtin() {
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(all(
+    feature = "unstable",
+    any(
+        target_feature = "sse2",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )
+))]
 #[test]
 fn direct_arithmetic_kernels_preserve_custom_alphabets() {
     let input = b"custom alphabet regression";
@@ -128,7 +134,7 @@ fn direct_arithmetic_kernels_preserve_custom_alphabets() {
     let mut encoded = vec![0; BCRYPT_PAD.encoded_len(input.len())];
     let mut decoded = vec![0; BCRYPT_PAD.decoded_len_estimate(encoded.len())];
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_feature = "sse2")]
     if BCRYPT_PAD.encode_avx2(input, &mut encoded).is_some() {
         assert_eq!(encoded, expected);
         let written = BCRYPT_PAD.decode_avx2(&encoded, &mut decoded).unwrap();
@@ -136,7 +142,7 @@ fn direct_arithmetic_kernels_preserve_custom_alphabets() {
         assert_eq!(&decoded[..input.len()], input);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if BCRYPT_PAD.encode_neon(input, &mut encoded).is_some() {
         assert_eq!(encoded, expected);
         let written = BCRYPT_PAD.decode_neon(&encoded, &mut decoded).unwrap();

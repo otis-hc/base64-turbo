@@ -8,7 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.6.2
+
+### Fixed
+
+* Builds on soft-float targets (`x86_64-unknown-none`, `x86_64-unknown-uefi`,
+  `i686-unknown-uefi`, `aarch64-unknown-none-softfloat`), where rustc rejects
+  SSE and NEON kernels. The vector kernels, and the `unstable` raw kernels,
+  now compile only where the target has SSE2 or AArch64 NEON; elsewhere,
+  including `i586` targets, Base64 runs on the scalar kernels.
 
 ### Changed
 
@@ -41,8 +49,11 @@ compatible.
     bits, so validation is an AND per vector and one `uminv` after the loop.
     A final block overlapping the previous one keeps the tail in the vector
     path.
-  * All memory traffic is single 16-byte vectors, as `cpu-dispatch` has no
-    safe `ld3`/`ld4`/`st3`; those would gain ~5% each way.
+  * All memory traffic is single 16-byte vectors: on V2, `st3`, `ld4` and
+    multi-register `st1` cost more than the in-register shuffles.
+* Requires `cpu-dispatch` 0.1.5, which fences streaming stores on their own
+  thread and builds on soft-float targets. It is no longer a dependency where
+  no vector kernel builds.
 * The published package includes the integration tests in `tests/`.
 * `benches/scripts/plot_bench.py` renders with matplotlib instead of plotly
   and kaleido, so it no longer needs a headless Chrome. Encode and decode sit

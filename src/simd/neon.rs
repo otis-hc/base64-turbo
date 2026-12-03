@@ -3,8 +3,8 @@
 //! Characters are translated with `tbl` lookups into tables built from the
 //! alphabet, so custom alphabets run here too; decode needs every character
 //! within `+`..=`z`. All memory traffic is single 16-byte vectors, with the
-//! (de)interleaving done in registers: `cpu-dispatch` has no safe
-//! `ld3`/`ld4`/`st3`, and on V2 the multi-register `st1` costs as much.
+//! (de)interleaving done in registers: on V2, `st3`, `ld4` and multi-register
+//! `st1` cost more than the shuffles they replace.
 
 use super::{window, window_mut};
 use crate::{Config, Error, scalar};

@@ -85,7 +85,7 @@ pub struct Alphabet {
     decode: [u8; 256],
     pairs: [u16; 4096],
     shifted: [[u32; 256]; 4],
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     neon_decode: Option<[u8; 80]>,
 }
 
@@ -119,7 +119,7 @@ impl Alphabet {
                 decode_shift_table(chars, 6),
                 decode_shift_table(chars, 0),
             ],
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             neon_decode: crate::simd::neon::decode_table(chars),
         }
     }
@@ -186,20 +186,20 @@ impl Alphabet {
     }
 
     /// Whether the AVX2 kernels can serve this alphabet.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_feature = "sse2")]
     #[inline]
     pub(crate) const fn has_arithmetic_kernels(&self) -> bool {
         !matches!(self.kind, Kind::Custom)
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_feature = "sse2")]
     #[inline]
     pub(crate) const fn is_url_safe(&self) -> bool {
         matches!(self.kind, Kind::UrlSafe)
     }
 
     /// The NEON decoder's table, if it can serve this alphabet.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[inline]
     pub(crate) const fn neon_decode_table(&self) -> Option<&[u8; 80]> {
         self.neon_decode.as_ref()
@@ -226,7 +226,10 @@ pub(crate) static URL_SAFE_TABLE: Alphabet = Alphabet::build(URL_SAFE_CHARS);
 /// For the kernel tests, which enumerate the built-ins by flag.
 #[cfg(all(
     test,
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        target_feature = "sse2",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )
 ))]
 pub(crate) const fn builtin(url_safe: bool) -> &'static Alphabet {
     if url_safe {

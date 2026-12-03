@@ -2,7 +2,10 @@
 
 use crate::{Alphabet, Error, alphabet, scalar};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_feature = "sse2",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 use crate::simd;
 
 /// What the kernels need to know: the alphabet tables and the padding rule.
@@ -300,10 +303,13 @@ impl Engine {
     // AVX2 on Coffee Lake, VBMI on Zen 5.
     #[inline]
     fn encode_dispatch(self, input: &[u8], dst: &mut [u8]) {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(
+            target_feature = "sse2",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
         let len = input.len();
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_feature = "sse2")]
         {
             if len >= 16
                 && let Some(vbmi) = simd::Avx512Vbmi::get()
@@ -320,7 +326,7 @@ impl Engine {
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         if len >= 16
             && let Some(neon) = simd::Neon::get()
         {
@@ -335,10 +341,13 @@ impl Engine {
         if self.decode_padding_indifferent {
             return scalar::decode_slice_forgiving(&self.config, input, dst);
         }
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(any(
+            target_feature = "sse2",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
         let len = input.len();
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_feature = "sse2")]
         {
             // Measured interleaved with an allocation, as real callers run it;
             // a tight loop keeps the LUTs hot and puts the crossover lower.
@@ -356,7 +365,7 @@ impl Engine {
         }
 
         // One 16-character block plus the 5-character read-ahead margin.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         if len >= 21
             && let Some(neon) = simd::Neon::get()
         {
@@ -410,7 +419,7 @@ impl Engine {
     /// # Panics
     ///
     /// If `dst` is shorter than [`Engine::encoded_len`].
-    #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     #[must_use]
     pub fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         if let Some(avx2) = simd::Avx2::get() {
@@ -437,7 +446,7 @@ impl Engine {
     ///
     /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64.
-    #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         if let Some(avx2) = simd::Avx2::get() {
             if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
@@ -461,7 +470,7 @@ impl Engine {
     /// # Panics
     ///
     /// If `dst` is shorter than [`Engine::encoded_len`].
-    #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     #[must_use]
     pub fn encode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         if let Some(vbmi) = simd::Avx512Vbmi::get() {
@@ -485,7 +494,7 @@ impl Engine {
     ///
     /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64.
-    #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         if let Some(vbmi) = simd::Avx512Vbmi::get() {
             if self.decode_padding_indifferent {
@@ -503,13 +512,12 @@ impl Engine {
 
     /// Encodes with the NEON kernel directly.
     ///
-    /// Returns `None`, writing nothing, where the target disables NEON
-    /// (`aarch64-unknown-none-softfloat`).
+    /// Returns `None`, writing nothing, where this CPU has no NEON.
     ///
     /// # Panics
     ///
     /// If `dst` is shorter than [`Engine::encoded_len`].
-    #[cfg(all(feature = "unstable", target_arch = "aarch64"))]
+    #[cfg(all(feature = "unstable", target_arch = "aarch64", target_feature = "neon"))]
     #[must_use]
     pub fn encode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         if let Some(neon) = simd::Neon::get() {
@@ -522,8 +530,7 @@ impl Engine {
     /// Decodes with the NEON kernel directly. Pad-indifferent engines, and
     /// custom alphabets with a character outside `+`..=`z`, fall back to scalar.
     ///
-    /// Returns `None`, writing nothing, where the target disables NEON
-    /// (`aarch64-unknown-none-softfloat`).
+    /// Returns `None`, writing nothing, where this CPU has no NEON.
     ///
     /// # Panics
     ///
@@ -533,7 +540,7 @@ impl Engine {
     ///
     /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
     /// valid Base64.
-    #[cfg(all(feature = "unstable", target_arch = "aarch64"))]
+    #[cfg(all(feature = "unstable", target_arch = "aarch64", target_feature = "neon"))]
     pub fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         if let Some(neon) = simd::Neon::get() {
             if self.decode_padding_indifferent {
