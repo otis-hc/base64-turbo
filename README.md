@@ -75,17 +75,17 @@ RFC 4648 layout arithmetically, so it falls back to scalar for custom alphabets.
 `cargo bench` ([criterion.rs](https://github.com/bheisler/criterion.rs)), every library on
 the same core. Encode / decode at **64 KiB**, in GiB/s:
 
-| Library | Lang | Verified `unsafe` | `c8a.large` | `c7i.large` |
-| :--- | :---: | :--- | ---: | ---: |
-| **base64-turbo** | Rust | Kani + Fuzz | 80.0 / **107.5** | **27.7** / **41.6** |
-| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | **80.2** / 107.1 | 18.5 / 39.1 |
-| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 49.5 / 10.6 | 18.3 / 5.3 |
-| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 29.9 / 33.4 | 18.2 / 21.5 |
-| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.5 / 27.6 | 9.2 / 14.1 |
-| [base64-simd](https://crates.io/crates/base64-simd) | Rust | none published | 14.6 / 14.5 | 9.5 / 9.3 |
+| Library | Lang | Verified `unsafe` | `c8a.large` | `c7i.large` | `c8g.large` |
+| :--- | :---: | :--- | ---: | ---: | ---: |
+| **base64-turbo** | Rust | Kani + Fuzz | 80.0 / **107.5** | **27.7** / **41.6** | **10.9** / **10.4** |
+| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | **80.2** / 107.1 | 18.5 / 39.1 | 8.9 / 8.3 |
+| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 49.5 / 10.6 | 18.3 / 5.3 | 2.8 / 1.9 |
+| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 29.9 / 33.4 | 18.2 / 21.5 | 9.2 / 10.3 |
+| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.5 / 27.6 | 9.2 / 14.1 | 5.5 / 5.2 |
+| [base64-simd](https://crates.io/crates/base64-simd) | Rust | none published | 14.6 / 14.5 | 9.5 / 9.3 | 5.6 / 4.7 |
 
 <sub>`c8a.large`: AMD EPYC 9R45 (Zen 5). `c7i.large`: Intel Xeon Platinum 8488C (Sapphire
-Rapids).</sub>
+Rapids). `c8g.large`: AWS Graviton4 (Neoverse V2), NEON.</sub>
 
 * **Peak:** 109.3 GiB/s encode, 126.2 GiB/s decode (both 4 KiB) on `c8a`. At 32 B,
   latency is ~3.8 ns to encode and ~5.5 ns to decode.
@@ -93,6 +93,9 @@ Rapids).</sub>
   1 MiB and 10 MB, and decode by ~14% at 1 MiB. It leads decode at 512 B and 4 KiB by
   4–13%. At 64 KiB, 512 KiB and 10 MB decode, and 64 KiB and 512 KiB encode, the two
   trade places within run-to-run noise (±3%).
+* **NEON** (`c8g`) leads encode by 14–20% from 512 B up. Decode beats Turbo-Base64 by
+  19–30% from 512 B up, trades places with `encodify` within 6% from 4 KiB, and trails it
+  at 512 B (12%) and 32 B.
 * **`base64`** is the only other crate with verification beyond fuzzing (MIRI), and runs
   at a quarter to a sixth of the speed.
 

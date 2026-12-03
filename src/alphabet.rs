@@ -40,18 +40,6 @@ const fn decode_shift_table(chars: &[u8; 64], shift: u32) -> [u32; 256] {
     table
 }
 
-#[cfg(target_arch = "aarch64")]
-const fn all_within(chars: &[u8; 64], range: &core::ops::Range<u8>) -> bool {
-    let mut i = 0;
-    while i < 64 {
-        if chars[i] < range.start || chars[i] >= range.end {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 const fn same_chars(a: &[u8; 64], b: &[u8; 64]) -> bool {
     let mut i = 0;
     while i < 64 {
@@ -98,7 +86,7 @@ pub struct Alphabet {
     pairs: [u16; 4096],
     shifted: [[u32; 256]; 4],
     #[cfg(target_arch = "aarch64")]
-    neon_decodes: bool,
+    neon_decode: Option<[u8; 80]>,
 }
 
 impl Alphabet {
@@ -132,7 +120,7 @@ impl Alphabet {
                 decode_shift_table(chars, 0),
             ],
             #[cfg(target_arch = "aarch64")]
-            neon_decodes: all_within(chars, &crate::simd::neon::DECODE_WINDOW),
+            neon_decode: crate::simd::neon::decode_table(chars),
         }
     }
 
@@ -210,11 +198,11 @@ impl Alphabet {
         matches!(self.kind, Kind::UrlSafe)
     }
 
-    /// Whether the NEON decoder can serve this alphabet.
+    /// The NEON decoder's table, if it can serve this alphabet.
     #[cfg(target_arch = "aarch64")]
     #[inline]
-    pub(crate) const fn neon_decodes(&self) -> bool {
-        self.neon_decodes
+    pub(crate) const fn neon_decode_table(&self) -> Option<&[u8; 80]> {
+        self.neon_decode.as_ref()
     }
 }
 

@@ -1,10 +1,10 @@
 //! NEON kernels, tuned on Neoverse V2 (Graviton4).
 //!
-//! Characters are translated with `tbl` lookups into the alphabet's own
-//! tables, so custom alphabets run here too; decode needs every character
-//! inside [`DECODE_WINDOW`]. All memory traffic is single 16-byte vectors:
-//! on V2 the multi-register `st1`/`st3`/`st4` and `ld4` forms cost more than
-//! (de)interleaving in registers.
+//! Characters are translated with `tbl` lookups into tables built from the
+//! alphabet, so custom alphabets run here too; decode needs every character
+//! within `+`..=`z`. All memory traffic is single 16-byte vectors, with the
+//! (de)interleaving done in registers: `cpu-dispatch` has no safe
+//! `ld3`/`ld4`/`st3`, and on V2 the multi-register `st1` costs as much.
 
 use super::{window, window_mut};
 use crate::{Config, Error, scalar};
@@ -12,16 +12,35 @@ use cpu_dispatch::{kernel, load, store};
 
 use core::arch::aarch64::{
     int16x8_t, uint8x16_t, uint8x16x3_t, uint8x16x4_t, vandq_u8, vbslq_u8, vdupq_n_u8, vdupq_n_u16,
-    vmaxq_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vqtbl3q_u8, vqtbl4q_u8, vqtbx1q_u8,
-    vreinterpretq_u8_u16, vreinterpretq_u16_u8, vshlq_u16, vshrq_n_u8, vsliq_n_u8, vsubq_u8,
-    vuzp1q_u8, vuzp2q_u8,
+    vminvq_u8, vqtbl1q_u8, vqtbl3q_u8, vqtbl4q_u8, vqtbx1q_u8, vreinterpretq_u8_u16,
+    vreinterpretq_u16_u8, vshlq_u16, vshrq_n_u8, vsliq_n_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
 };
 
 #[cfg(test)]
 mod tests;
 
-/// The characters decode translates: `tbl4` covers the first 64, `tbx1` the rest.
-pub(crate) const DECODE_WINDOW: core::ops::Range<u8> = 0x2B..0x7B;
+/// The first character decode translates; `tbl4` covers the next 64, `tbx1` 16 more.
+const DECODE_START: u8 = b'+';
+
+/// Decode table over `+`..=`z`: index `| 0xC0` for alphabet characters, 0 for
+/// the rest, as `tbl` returns past the table. `None` if a character of `chars`
+/// lies outside. [`pack`] ignores the flag bits.
+#[allow(clippy::cast_possible_truncation)] // `i < 64`
+pub(crate) const fn decode_table(chars: &[u8; 64]) -> Option<[u8; 80]> {
+    let mut table = [0; 80];
+    let mut i = 0;
+    while i < 64 {
+        let Some(at) = chars[i].checked_sub(DECODE_START) else {
+            return None;
+        };
+        if at as usize >= table.len() {
+            return None;
+        }
+        table[at as usize] = i as u8 | 0xC0;
+        i += 1;
+    }
+    Some(table)
+}
 
 /// [`encode_vec`]'s shuffle for the first 12 bytes of a 16-byte load.
 const ENC_FIRST_12: [u8; 16] = [1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10];
@@ -78,14 +97,12 @@ kernel! { "neon" =>
     }
 }
 
-/// 16 characters -> their 6-bit values and window offsets. A character outside
-/// the alphabet yields `0xFF` inside the window, or an offset past its length.
+/// 16 characters -> their [`decode_table`] entries.
 #[inline]
 #[target_feature(enable = "neon")]
-fn decode_vec(lo: uint8x16x4_t, hi: uint8x16_t, input: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
-    let offset = vsubq_u8(input, vdupq_n_u8(DECODE_WINDOW.start));
-    let values = vqtbx1q_u8(vqtbl4q_u8(lo, offset), hi, vsubq_u8(offset, vdupq_n_u8(64)));
-    (values, offset)
+fn decode_vec(lo: uint8x16x4_t, hi: uint8x16_t, input: uint8x16_t) -> uint8x16_t {
+    let offset = vsubq_u8(input, vdupq_n_u8(DECODE_START));
+    vqtbx1q_u8(vqtbl4q_u8(lo, offset), hi, vsubq_u8(offset, vdupq_n_u8(64)))
 }
 
 /// `st3`'s interleave as three `tbl3` shuffles: output byte `k` is byte
@@ -101,7 +118,7 @@ const INTERLEAVE: [[u8; 16]; 3] = {
     table
 };
 
-/// 64 6-bit values -> 48 bytes.
+/// 64 6-bit values, bits 6 and 7 ignored, -> 48 bytes.
 #[inline]
 #[target_feature(enable = "neon")]
 fn pack(values: [uint8x16_t; 4]) -> [uint8x16_t; 3] {
@@ -126,54 +143,71 @@ fn pack(values: [uint8x16_t; 4]) -> [uint8x16_t; 3] {
     ]
 }
 
+/// Decodes 64 characters into 48 bytes, AND-ing their table entries into `valid`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn decode_block(
+    lo: uint8x16x4_t,
+    hi: uint8x16_t,
+    src: &[u8; 64],
+    out: &mut [u8; 48],
+    valid: uint8x16_t,
+) -> uint8x16_t {
+    let v0 = decode_vec(lo, hi, load(window(src, 0)));
+    let v1 = decode_vec(lo, hi, load(window(src, 16)));
+    let v2 = decode_vec(lo, hi, load(window(src, 32)));
+    let v3 = decode_vec(lo, hi, load(window(src, 48)));
+
+    let [b0, b1, b2] = pack([v0, v1, v2, v3]);
+    store(window_mut(out, 0), b0);
+    store(window_mut(out, 16), b1);
+    store(window_mut(out, 32), b2);
+
+    vandq_u8(valid, vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3)))
+}
+
 kernel! { "neon" =>
 /// Decodes `input` into `dst`, which must hold its
-/// [`decoded_len_estimate`](crate::Engine::decoded_len_estimate). Every
-/// character of `config`'s alphabet must lie in [`DECODE_WINDOW`].
+/// [`decoded_len_estimate`](crate::Engine::decoded_len_estimate). Alphabets
+/// without a [`decode_table`] run the scalar kernel.
 pub(crate) fn decode_slice_neon(
     config: &Config,
     input: &[u8],
     dst: &mut [u8],
 ) -> Result<usize, Error> {
-    // Characters every pass leaves after itself: the final quad, which may
-    // hold padding, plus one so a single's 4-byte overhang fits within
-    // `decoded_len_estimate`.
-    const DEC_LEAD: usize = 5;
-
-    let table = config.alphabet.decode_table();
-    let start = usize::from(DECODE_WINDOW.start);
-    let lo = load::<uint8x16x4_t>(window(table, start));
-    let hi = load::<uint8x16_t>(window(table, start + 64));
+    let Some(table) = config.alphabet.neon_decode_table() else {
+        return scalar::decode_slice(config, input, dst);
+    };
+    let lo = load::<uint8x16x4_t>(window(table, 0));
+    let hi = load::<uint8x16_t>(window(table, 64));
 
     // Errors are only gathered here and checked once at the end.
-    let (mut values_or, mut offset_max) = (vdupq_n_u8(0), vdupq_n_u8(0));
+    let mut valid = vdupq_n_u8(0xFF);
 
-    let safe_len = input.len().saturating_sub(DEC_LEAD);
-    let blocks = safe_len / 64;
+    // Everything before the final quad, which may hold padding and is left
+    // to scalar.
+    let body = input.len().saturating_sub(1) / 4 * 4;
+    let blocks = body / 64;
     let (src, _) = input[..blocks * 64].as_chunks::<64>();
     let (out, _) = dst[..blocks * 48].as_chunks_mut::<48>();
     for (src, out) in src.iter().zip(out) {
-        let (v0, f0) = decode_vec(lo, hi, load(window(src, 0)));
-        let (v1, f1) = decode_vec(lo, hi, load(window(src, 16)));
-        let (v2, f2) = decode_vec(lo, hi, load(window(src, 32)));
-        let (v3, f3) = decode_vec(lo, hi, load(window(src, 48)));
-
-        values_or = vorrq_u8(values_or, vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3)));
-        offset_max = vmaxq_u8(offset_max, vmaxq_u8(vmaxq_u8(f0, f1), vmaxq_u8(f2, f3)));
-
-        let [b0, b1, b2] = pack([v0, v1, v2, v3]);
-        store(window_mut(out, 0), b0);
-        store(window_mut(out, 16), b1);
-        store(window_mut(out, 32), b2);
+        valid = decode_block(lo, hi, src, out, valid);
     }
 
     // The next load starts at `input[i]` and its output at `dst[o]`.
     let (mut i, mut o) = (blocks * 64, blocks * 48);
-    // Writes 16 bytes for 12 of output; the extra 4 are overwritten next.
-    while i + 16 <= safe_len {
-        let (v, f) = decode_vec(lo, hi, load(window(input, i)));
-        values_or = vorrq_u8(values_or, v);
-        offset_max = vmaxq_u8(offset_max, f);
+    if blocks > 0 && i < body {
+        // One more block, ending at `body`; it rewrites some of the last.
+        let at = body - 64;
+        valid = decode_block(lo, hi, window(input, at), window_mut(dst, at / 4 * 3), valid);
+        (i, o) = (body, body / 4 * 3);
+    }
+
+    // Short inputs only. Each writes 16 bytes for 12; leaving 5 characters
+    // keeps the overhang within `decoded_len_estimate`.
+    while i + 16 + 5 <= input.len() {
+        let v = decode_vec(lo, hi, load(window(input, i)));
+        valid = vandq_u8(valid, v);
 
         let zero = vdupq_n_u8(0);
         store(window_mut(dst, o), pack([v, zero, zero, zero])[0]);
@@ -182,8 +216,7 @@ pub(crate) fn decode_slice_neon(
         o += 12;
     }
 
-    let window_len = DECODE_WINDOW.end - DECODE_WINDOW.start;
-    if vmaxvq_u8(values_or) >= 64 || vmaxvq_u8(offset_max) >= window_len {
+    if vminvq_u8(valid) < 0xC0 {
         return Err(Error::InvalidCharacter);
     }
 

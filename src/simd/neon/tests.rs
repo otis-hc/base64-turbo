@@ -21,15 +21,19 @@ fn neon_length_sweep() {
 }
 
 /// Every non-alphabet byte at the edges of each tier. 700 bytes encode to
-/// 936 characters: 14 quads, two singles, then an 8-character scalar tail.
+/// 936 characters: 14 blocks, one more ending at 932 and overlapping the
+/// last, then the scalar quad. 40 bytes encode to 56: three singles, then 8
+/// characters of scalar.
 #[test]
 fn neon_decode_rejects_invalid_in_every_tier() {
     for config in [STD, URL, BCRYPT] {
+        let decode = |c: &Config, i: &[u8], d: &mut [u8]| decode_slice_neon(neon(), c, i, d);
         check_rejects_invalid(
             &config,
-            |c, i, d| decode_slice_neon(neon(), c, i, d),
+            decode,
             700,
-            &[0, 63, 64, 895, 896, 911, 912, 927, 928, 935],
+            &[0, 63, 64, 867, 868, 895, 896, 931, 932, 935],
         );
+        check_rejects_invalid(&config, decode, 40, &[0, 15, 16, 47, 48, 55]);
     }
 }

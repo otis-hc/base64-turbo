@@ -358,7 +358,6 @@ impl Engine {
         // One 16-character block plus the 5-character read-ahead margin.
         #[cfg(target_arch = "aarch64")]
         if len >= 21
-            && self.config.alphabet.neon_decodes()
             && let Some(neon) = simd::Neon::get()
         {
             return simd::neon::decode_slice_neon(neon, &self.config, input, dst);
@@ -537,7 +536,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_arch = "aarch64"))]
     pub fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         if let Some(neon) = simd::Neon::get() {
-            if self.decode_padding_indifferent || !self.config.alphabet.neon_decodes() {
+            if self.decode_padding_indifferent {
                 return Some(self.decode_scalar_any(input, dst));
             }
             return Some(simd::neon::decode_slice_neon(

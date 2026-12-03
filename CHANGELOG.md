@@ -30,16 +30,19 @@ compatible.
     lost up to ~30% at 10 MiB with a cache-resident destination. The AVX2
     tier keeps 5/8x.
 * NEON kernels rewritten and tuned on Neoverse V2 (Graviton4, `c8g.large`):
-  roughly 2.3x faster encode and 2.5x faster decode, ahead of Turbo-Base64
-  by ~20% both ways at 4–64 KiB.
+  roughly 2.3x faster encode and 2.5x faster decode. At 64 KiB, 10.9 / 10.4
+  GiB/s against Turbo-Base64's 8.9 / 8.3. Encode leads every codec by 14–20%
+  from 512 B up; decode is within 6% of `encodify` from 4 KiB.
   * Characters are translated with `tbl` lookups into the alphabet's own
     tables, so custom alphabets now run on NEON too. Decode needs every
     character in `+`..=`z` and falls back to scalar otherwise.
   * Decode packs 64 characters in registers (`uzp`, `sli`, `tbl3`) into three
-    whole 16-byte stores, and checks for invalid characters once, after the
-    vector loop.
-  * All memory traffic is single 16-byte vectors; on V2 the multi-register
-    `ld4`/`st3`/`st4` forms cost more than shuffling in registers.
+    whole 16-byte stores. Its table flags valid entries with the top two
+    bits, so validation is an AND per vector and one `uminv` after the loop.
+    A final block overlapping the previous one keeps the tail in the vector
+    path.
+  * All memory traffic is single 16-byte vectors, as `cpu-dispatch` has no
+    safe `ld3`/`ld4`/`st3`; those would gain ~5% each way.
 * The published package includes the integration tests in `tests/`.
 * `benches/scripts/plot_bench.py` renders with matplotlib instead of plotly
   and kaleido, so it no longer needs a headless Chrome. Encode and decode sit
@@ -47,10 +50,13 @@ compatible.
   margin over the fastest other codec. Charts go to `benches/imgs/`.
 * `c8a.large` and `c7i.large` results re-measured; the `c7i.large` run now
   includes `encodify`.
+* `c8g.large` (Graviton4) results and chart added.
 
 [![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](benches/imgs/c8a-large-2026-12-01.png)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c8a-large-2026-12-01.png?raw=true)
 
 [![Base64 throughput by payload size on AWS c7i.large (Intel Xeon Platinum 8488C)](benches/imgs/c7i-large-2026-12-01.png)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c7i-large-2026-12-01.png?raw=true)
+
+[![Base64 throughput by payload size on AWS c8g.large (AWS Graviton4)](benches/imgs/c8g-large-2026-12-02.png)](https://tee-git.com/hacer-bark/base64-turbo/blob/main/benches/imgs/c8g-large-2026-12-02.png?raw=true)
 
 ## 0.6.1
 
