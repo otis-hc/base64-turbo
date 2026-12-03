@@ -87,6 +87,22 @@ the same core. Encode / decode at **64 KiB**, in GiB/s:
 <sub>`c8a.large`: AMD EPYC 9R45 (Zen 5). `c7i.large`: Intel Xeon Platinum 8488C (Sapphire
 Rapids). `c8g.large`: AWS Graviton4 (Neoverse V2), NEON.</sub>
 
+![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8a-large-2026-12-01.png)
+
+<details>
+<summary><code>c8g.large</code>: AWS Graviton4</summary>
+
+![Base64 throughput by payload size on AWS c8g.large (AWS Graviton4)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8g-large-2026-12-02.png)
+
+</details>
+
+<details>
+<summary><code>c7i.large</code>: Intel Sapphire Rapids</summary>
+
+![Base64 throughput by payload size on AWS c7i.large (Intel Xeon Platinum 8488C)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c7i-large-2026-12-01.png)
+
+</details>
+
 * **Peak:** 109.3 GiB/s encode, 126.2 GiB/s decode (both 4 KiB) on `c8a`. At 32 B,
   latency is ~3.8 ns to encode and ~5.5 ns to decode.
 * **Turbo-Base64** is the one to beat. We lead encode by 16–36% at 32 B, 512 B, 4 KiB,

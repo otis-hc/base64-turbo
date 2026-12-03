@@ -20,7 +20,6 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib import patheffects  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
 BENCH_RE = re.compile(r"_Performances/(Encode|Decode)/(\w+)/(\d+)")
@@ -40,14 +39,12 @@ LIBRARIES = {
 OURS = "Turbo"
 ROOF = "Memcpy"
 
-SURFACE = "#ffffff"
-INK = "#191919"
-INK_2 = "#666666"
-GRID = "#e8e8e8"
+# Transparent background: the greys must read on both light and dark pages.
+INK = "#777777"
+INK_2 = "#888888"
+GRID = "#808080"
 AHEAD = "#257de0"
 BEHIND = "#ec4647"
-# Keeps a label legible where it crosses a line.
-HALO = [patheffects.withStroke(linewidth=3, foreground=SURFACE)]
 
 
 def parse(text):
@@ -78,14 +75,14 @@ def nice_step(top, ticks=6):
 
 
 def style_axis(ax, sizes):
-    ax.set_facecolor(SURFACE)
+    ax.set_facecolor("none")
     ax.set_xticks(range(len(sizes)), [format_size(s) for s in sizes])
     ax.set_xlim(-0.35, len(sizes) - 0.65)
-    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.grid(axis="y", color=GRID, alpha=0.25, linewidth=0.8)
     ax.set_axisbelow(True)
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
-    ax.spines["bottom"].set_color("#bdbdbd")
+    ax.spines["bottom"].set_color("#808080")
     ax.tick_params(colors=INK_2, labelsize=10, length=0, pad=6)
 
 
@@ -104,8 +101,7 @@ def throughput_panel(ax, rows, sizes, y_top, step):
                 linewidth=2.6 if ours else 1.6,
                 marker=marker,
                 markersize=8 if ours else 6.5,
-                markeredgecolor=SURFACE,
-                markeredgewidth=1.5,
+                markeredgewidth=0,
                 zorder=4 if ours else 3,
             )
 
@@ -122,7 +118,7 @@ def throughput_panel(ax, rows, sizes, y_top, step):
         if up and below and v - max(below) > 2 * gap and v > y_top * 0.85:
             up = False
         ax.annotate(
-            f"{LIBRARIES[lib][1]} {v:.1f}" if v >= 1 else f"{LIBRARIES[lib][1]} {v:.2f}",
+            f"{LIBRARIES[lib][1]}\n{v:.1f}" if v >= 1 else f"{LIBRARIES[lib][1]}\n{v:.2f}",
             (x, v),
             xytext=(0, 9 if up else -9),
             textcoords="offset points",
@@ -131,7 +127,6 @@ def throughput_panel(ax, rows, sizes, y_top, step):
             fontsize=9.5,
             color=INK,
             fontweight="bold" if lib == OURS else "normal",
-            path_effects=HALO,
             zorder=5,
         )
 
@@ -179,7 +174,10 @@ def ratio_panel(ax, bars, limits):
 
 def render(data, out, machine):
     sizes = sorted({s for rows in data.values() for s in rows})
-    peak = max(v for rows in data.values() for row in rows.values() for v in row.values())
+    rows = [row for phase in data.values() for row in phase.values()]
+    fastest = max(v for row in rows for k, v in row.items() if k != ROOF)
+    # A roof far above every codec would flatten them; let it run off the top instead.
+    peak = max(fastest, min(max(row.get(ROOF, 0) for row in rows), 2 * fastest))
     step = nice_step(peak)
     y_top = math.ceil(peak * 1.08 / step) * step
 
@@ -190,7 +188,7 @@ def render(data, out, machine):
         figsize=(14, 8.4),
         gridspec_kw={"height_ratios": [3, 1.05], "hspace": 0.32, "wspace": 0.1},
         sharey="row",
-        facecolor=SURFACE,
+        facecolor="none",
     )
     bars = {phase: ratios(data[phase], sizes) for phase in data}
     rs = [r for b in bars.values() for _, r, _ in b] or [1]
@@ -216,7 +214,7 @@ def render(data, out, machine):
 
     handles = [
         Line2D([], [], color=c, marker=m, linewidth=2, markersize=7,
-               markeredgecolor=SURFACE, label=label)
+               markeredgewidth=0, label=label)
         for label, _, c, m in LIBRARIES.values()
     ] + [Line2D([], [], color="#9e9e9e", linewidth=1.5, dashes=(4, 3), label="memcpy (roof)")]
     fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(0.055, 0.915),
@@ -224,7 +222,7 @@ def render(data, out, machine):
                handlelength=2.2, columnspacing=1.6)
 
     fig.subplots_adjust(left=0.06, right=0.97, top=0.81, bottom=0.07)
-    fig.savefig(out, dpi=150, facecolor=SURFACE)
+    fig.savefig(out, dpi=150, transparent=True)
 
 
 def main():

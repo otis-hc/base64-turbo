@@ -47,7 +47,12 @@ compatible.
 * `benches/scripts/plot_bench.py` renders with matplotlib instead of plotly
   and kaleido, so it no longer needs a headless Chrome. Encode and decode sit
   side by side over evenly spaced sizes, each above a panel of base64-turbo's
-  margin over the fastest other codec. Charts go to `benches/imgs/`.
+  margin over the fastest other codec. Charts go to `benches/imgs/`, on a
+  transparent background that reads in light and dark themes. The axis
+  follows the codecs and lets a memcpy roof more than twice as fast run off
+  the top.
+* The README shows the `c8a.large` chart, with `c8g.large` and `c7i.large`
+  in collapsed sections.
 * `c8a.large` and `c7i.large` results re-measured; the `c7i.large` run now
   includes `encodify`.
 * `c8g.large` (Graviton4) results and chart added.
