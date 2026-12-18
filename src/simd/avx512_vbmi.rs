@@ -9,7 +9,7 @@
 //! `=` padding, and decode stops at it and checks the dropped bits by mask, so
 //! a short input is one masked step and no call ever enters the scalar kernel
 //! for valid input. Both permute tables come from the
-//! [`Alphabet`](crate::Alphabet), so custom alphabets run at full speed.
+//! [`Alphabet`], so custom alphabets run at full speed.
 //!
 //! Past the LLC both kernels are memory bound; see [`nontemporal_min`].
 

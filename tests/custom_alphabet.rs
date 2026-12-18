@@ -124,7 +124,11 @@ fn standard_chars_via_custom_api_match_builtin() {
     feature = "unstable",
     any(
         target_feature = "sse2",
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        )
     )
 ))]
 #[test]
@@ -135,17 +139,40 @@ fn direct_arithmetic_kernels_preserve_custom_alphabets() {
     let mut decoded = vec![0; BCRYPT_PAD.decoded_len_estimate(encoded.len())];
 
     #[cfg(target_feature = "sse2")]
-    if BCRYPT_PAD.encode_avx2(input, &mut encoded).is_some() {
-        assert_eq!(encoded, expected);
-        let written = BCRYPT_PAD.decode_avx2(&encoded, &mut decoded).unwrap();
-        assert_eq!(written, Ok(input.len()));
-        assert_eq!(&decoded[..input.len()], input);
+    {
+        type Encode = fn(&Engine, &[u8], &mut [u8]) -> Option<()>;
+        type Decode = fn(&Engine, &[u8], &mut [u8]) -> Option<Result<usize, Error>>;
+        for (encode, decode) in [
+            (
+                Engine::encode_ssse3 as Encode,
+                Engine::decode_ssse3 as Decode,
+            ),
+            (Engine::encode_avx2, Engine::decode_avx2),
+        ] {
+            if encode(&BCRYPT_PAD, input, &mut encoded).is_some() {
+                assert_eq!(encoded, expected);
+                let written = decode(&BCRYPT_PAD, &encoded, &mut decoded).unwrap();
+                assert_eq!(written, Ok(input.len()));
+                assert_eq!(&decoded[..input.len()], input);
+            }
+        }
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if BCRYPT_PAD.encode_neon(input, &mut encoded).is_some() {
         assert_eq!(encoded, expected);
         let written = BCRYPT_PAD.decode_neon(&encoded, &mut decoded).unwrap();
+        assert_eq!(written, Ok(input.len()));
+        assert_eq!(&decoded[..input.len()], input);
+    }
+
+    #[cfg(all(
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    ))]
+    if BCRYPT_PAD.encode_simd128(input, &mut encoded).is_some() {
+        assert_eq!(encoded, expected);
+        let written = BCRYPT_PAD.decode_simd128(&encoded, &mut decoded).unwrap();
         assert_eq!(written, Ok(input.len()));
         assert_eq!(&decoded[..input.len()], input);
     }

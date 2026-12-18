@@ -1,6 +1,8 @@
 /// Errors returned by the encode and decode entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
+// Word-sized, so `Result<usize, Error>` returns in registers, not memory.
+#[repr(usize)]
 pub enum Error {
     /// The input length is not a valid Base64 length for this engine.
     ///

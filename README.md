@@ -7,8 +7,9 @@
 
 **A Base64 codec that peaks past 100 GiB/s, without a line of `unsafe` of its own.**
 
-* **Fast.** AVX-512 VBMI, AVX2 and NEON kernels, picked at runtime. 104 GiB/s encode and
-  108 GiB/s decode on AMD Zen 5, the fastest Rust crate measured at 64 KiB.
+* **Fast.** AVX-512 VBMI, AVX2, SSSE3 and NEON kernels, picked at runtime, and SIMD128
+  on WebAssembly. 104 GiB/s encode and 108 GiB/s decode on AMD Zen 5, the fastest Rust
+  crate measured at 64 KiB.
 * **Proven.** `#![forbid(unsafe_code)]`. CPU-feature tokens and vector moves come from
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), where Kani proves every memory
   access exact. It is the only runtime dependency.
@@ -67,8 +68,9 @@ assert_eq!(ENGINE.decode("YETqZE6").unwrap(), b"hello");
 ```
 
 Custom alphabets run at full speed on the scalar, VBMI and NEON kernels, which are table
-lookups; NEON decodes them when every character lies in `+`..=`z`. AVX2 computes the
-RFC 4648 layout arithmetically, so it falls back to scalar for custom alphabets.
+lookups; NEON decodes them when every character lies in `+`..=`z`. AVX2, SSSE3 and
+SIMD128 compute the RFC 4648 layout arithmetically, so they fall back to scalar for custom
+alphabets.
 
 ## Benchmarks
 
@@ -174,18 +176,25 @@ every tier and fuzzed with `cargo-fuzz`.
 need `Read`/`Write` adapters.
 
 **Is NEON production-ready?** Best-effort. Its memory accesses are checked like the x86
-ones, but it isn't fuzzed and may be dropped later.
+ones, but it isn't fuzzed.
 
 **Can I pick the kernel at build time?** Yes: `-C target-cpu=native` or
 `-C target-feature=+avx512f,+avx512bw,+avx512vbmi` selects that tier without detection.
 
-**CPUs without AVX2?** They get the scalar kernel. It's slower, but just as safe.
+**CPUs without AVX2?** They get the SSSE3 kernel (Intel since Core 2, AMD since Bobcat and
+Bulldozer): about half of AVX2's throughput, two to three times scalar's. Older CPUs run
+scalar.
+
+**WebAssembly?** Wasm can't detect features at runtime, so SIMD is opt-in. Enable
+`features = ["wasm-simd"]`; the module then needs an engine with SIMD, which every
+current browser, Node and Wasmtime have. `-C target-feature=+relaxed-simd` is faster
+still, but Safari won't load it. Without either, wasm runs scalar.
 
 ## Acknowledgements
 
 * **[Alfred Klomp](https://github.com/aklomp), [`aklomp/base64`](https://github.com/aklomp/base64)
-  (BSD-2-Clause).** The AVX2 decoder's validation, and the encoder's loop and single-LUT
-  mapping. The URL-safe tables are our own, verified exhaustively.
+  (BSD-2-Clause).** The AVX2 and SSSE3 decoders' validation, the AVX2 encoder's loop, and
+  both encoders' single-LUT mapping. The URL-safe tables are our own, verified exhaustively.
 * **[Daniel Lemire](https://github.com/lemire) and Wojciech Muła,
   [`fastbase64`](https://github.com/lemire/fastbase64) (BSD-2-Clause).** An independent
   write-up of the same decoder.

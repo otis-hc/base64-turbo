@@ -2,18 +2,21 @@
 //!
 //! Characters are translated with `tbl` lookups into tables built from the
 //! alphabet, so custom alphabets run here too; decode needs every character
-//! within `+`..=`z`. All memory traffic is single 16-byte vectors, with the
-//! (de)interleaving done in registers: on V2, `st3`, `ld4` and multi-register
-//! `st1` cost more than the shuffles they replace.
+//! within `+`..=`z`. Encode moves single 16-byte vectors and shuffles in
+//! registers, as `ld3`, `st4` and multi-register `st1` cost more on V2.
+//! Decode is the exception: `ld4` and `st3` beat the in-register
+//! (de)interleave by 4-9%.
 
 use super::{window, window_mut};
 use crate::{Config, Error, scalar};
-use cpu_dispatch::{kernel, load, store};
+use cpu_dispatch::aarch64::{load_interleaved, store_interleaved};
+use cpu_dispatch::{cast, kernel, load, store};
 
 use core::arch::aarch64::{
     int16x8_t, uint8x16_t, uint8x16x3_t, uint8x16x4_t, vandq_u8, vbslq_u8, vdupq_n_u8, vdupq_n_u16,
-    vminvq_u8, vqtbl1q_u8, vqtbl3q_u8, vqtbl4q_u8, vqtbx1q_u8, vreinterpretq_u8_u16,
-    vreinterpretq_u16_u8, vshlq_u16, vshrq_n_u8, vsliq_n_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
+    vminvq_u8, vqtbl1q_u8, vqtbl4q_u8, vqtbx1q_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+    vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshlq_u16, vshrq_n_u8, vshrq_n_u16, vshrq_n_u32,
+    vsliq_n_u8, vsliq_n_u16, vsliq_n_u32, vsubq_u8,
 };
 
 #[cfg(test)]
@@ -24,7 +27,7 @@ const DECODE_START: u8 = b'+';
 
 /// Decode table over `+`..=`z`: index `| 0xC0` for alphabet characters, 0 for
 /// the rest, as `tbl` returns past the table. `None` if a character of `chars`
-/// lies outside. [`pack`] ignores the flag bits.
+/// lies outside. [`pack_planes`] and [`decode_quarter`] ignore the flag bits.
 #[allow(clippy::cast_possible_truncation)] // `i < 64`
 pub(crate) const fn decode_table(chars: &[u8; 64]) -> Option<[u8; 80]> {
     let mut table = [0; 80];
@@ -105,42 +108,16 @@ fn decode_vec(lo: uint8x16x4_t, hi: uint8x16_t, input: uint8x16_t) -> uint8x16_t
     vqtbx1q_u8(vqtbl4q_u8(lo, offset), hi, vsubq_u8(offset, vdupq_n_u8(64)))
 }
 
-/// `st3`'s interleave as three `tbl3` shuffles: output byte `k` is byte
-/// `k / 3` of plane `k % 3`.
-#[allow(clippy::cast_possible_truncation)] // `k < 48`
-const INTERLEAVE: [[u8; 16]; 3] = {
-    let mut table = [[0; 16]; 3];
-    let mut k = 0;
-    while k < 48 {
-        table[k / 16][k % 16] = ((k % 3) * 16 + k / 3) as u8;
-        k += 1;
-    }
-    table
-};
-
-/// 64 6-bit values, bits 6 and 7 ignored, -> 48 bytes.
+/// Planes of each quad's 1st, 2nd, 3rd and 4th value, bits 6 and 7 ignored,
+/// -> planes of each 3-byte group's bytes.
 #[inline]
 #[target_feature(enable = "neon")]
-fn pack(values: [uint8x16_t; 4]) -> [uint8x16_t; 3] {
-    let [v0, v1, v2, v3] = values;
-    // Planes of each quad's 1st, 2nd, 3rd and 4th value.
-    let (even_01, odd_01) = (vuzp1q_u8(v0, v1), vuzp2q_u8(v0, v1));
-    let (even_23, odd_23) = (vuzp1q_u8(v2, v3), vuzp2q_u8(v2, v3));
-    let q0 = vuzp1q_u8(even_01, even_23);
-    let q1 = vuzp1q_u8(odd_01, odd_23);
-    let q2 = vuzp2q_u8(even_01, even_23);
-    let q3 = vuzp2q_u8(odd_01, odd_23);
-
-    let bytes = uint8x16x3_t(
-        vsliq_n_u8(vshrq_n_u8(q1, 4), q0, 2),
-        vsliq_n_u8(vshrq_n_u8(q2, 2), q1, 4),
-        vsliq_n_u8(q3, q2, 6),
-    );
-    [
-        vqtbl3q_u8(bytes, load(&INTERLEAVE[0])),
-        vqtbl3q_u8(bytes, load(&INTERLEAVE[1])),
-        vqtbl3q_u8(bytes, load(&INTERLEAVE[2])),
-    ]
+fn pack_planes(q0: uint8x16_t, q1: uint8x16_t, q2: uint8x16_t, q3: uint8x16_t) -> uint8x16x3_t {
+    uint8x16x3_t(
+        vsliq_n_u8::<2>(vshrq_n_u8::<4>(q1), q0),
+        vsliq_n_u8::<4>(vshrq_n_u8::<2>(q2), q1),
+        vsliq_n_u8::<6>(q3, q2),
+    )
 }
 
 /// Decodes 64 characters into 48 bytes, AND-ing their table entries into `valid`.
@@ -153,17 +130,40 @@ fn decode_block(
     out: &mut [u8; 48],
     valid: uint8x16_t,
 ) -> uint8x16_t {
-    let v0 = decode_vec(lo, hi, load(window(src, 0)));
-    let v1 = decode_vec(lo, hi, load(window(src, 16)));
-    let v2 = decode_vec(lo, hi, load(window(src, 32)));
-    let v3 = decode_vec(lo, hi, load(window(src, 48)));
-
-    let [b0, b1, b2] = pack([v0, v1, v2, v3]);
-    store(window_mut(out, 0), b0);
-    store(window_mut(out, 16), b1);
-    store(window_mut(out, 32), b2);
+    // Planes of each quad's 1st, 2nd, 3rd and 4th character.
+    let uint8x16x4_t(c0, c1, c2, c3) = load_interleaved(src);
+    let v0 = decode_vec(lo, hi, c0);
+    let v1 = decode_vec(lo, hi, c1);
+    let v2 = decode_vec(lo, hi, c2);
+    let v3 = decode_vec(lo, hi, c3);
+    store_interleaved(out, pack_planes(v0, v1, v2, v3));
 
     vandq_u8(valid, vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3)))
+}
+
+/// Picks bytes 2, 1, 0 of each 32-bit lane: a quad's 24 bits, big-endian.
+const QUAD_BYTES: [u8; 16] = [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 3, 7, 11, 15];
+
+/// Decodes 16 characters into 12 bytes, AND-ing their table entries into `valid`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn decode_quarter(
+    lo: uint8x16x4_t,
+    hi: uint8x16_t,
+    src: &[u8; 16],
+    out: &mut [u8; 12],
+    valid: uint8x16_t,
+) -> uint8x16_t {
+    let v = decode_vec(lo, hi, load(src));
+    // Merge neighbours in place: 6+6 bits per 16-bit lane, then 12+12 per
+    // 32-bit lane. `sli` drops the flag bits of the value it shifts in.
+    let pairs = vreinterpretq_u16_u8(v);
+    let pairs = vsliq_n_u16::<6>(vshrq_n_u16::<8>(pairs), pairs);
+    let quads = vreinterpretq_u32_u8(vreinterpretq_u8_u16(pairs));
+    let quads = vsliq_n_u32::<12>(vshrq_n_u32::<16>(quads), quads);
+    let bytes: [u8; 16] = cast(vqtbl1q_u8(vreinterpretq_u8_u32(quads), load(&QUAD_BYTES)));
+    out.copy_from_slice(&bytes[..12]);
+    vandq_u8(valid, v)
 }
 
 kernel! { "neon" =>
@@ -178,48 +178,46 @@ pub(crate) fn decode_slice_neon(
     let Some(table) = config.alphabet.neon_decode_table() else {
         return scalar::decode_slice(config, input, dst);
     };
-    let lo = load::<uint8x16x4_t>(window(table, 0));
-    let hi = load::<uint8x16_t>(window(table, 64));
-
-    // Errors are only gathered here and checked once at the end.
-    let mut valid = vdupq_n_u8(0xFF);
-
     // Everything before the final quad, which may hold padding and is left
     // to scalar.
     let body = input.len().saturating_sub(1) / 4 * 4;
-    let blocks = body / 64;
-    let (src, _) = input[..blocks * 64].as_chunks::<64>();
-    let (out, _) = dst[..blocks * 48].as_chunks_mut::<48>();
-    for (src, out) in src.iter().zip(out) {
-        valid = decode_block(lo, hi, src, out, valid);
+    if body < 16 {
+        return scalar::decode_slice(config, input, dst);
     }
+    let lo = load::<uint8x16x4_t>(window(table, 0));
+    let hi = load::<uint8x16_t>(window(table, 64));
 
-    // The next load starts at `input[i]` and its output at `dst[o]`.
-    let (mut i, mut o) = (blocks * 64, blocks * 48);
-    if blocks > 0 && i < body {
-        // One more block, ending at `body`; it rewrites some of the last.
-        let at = body - 64;
-        valid = decode_block(lo, hi, window(input, at), window_mut(dst, at / 4 * 3), valid);
-        (i, o) = (body, body / 4 * 3);
-    }
-
-    // Short inputs only. Each writes 16 bytes for 12; leaving 5 characters
-    // keeps the overhang within `decoded_len_estimate`.
-    while i + 16 + 5 <= input.len() {
-        let v = decode_vec(lo, hi, load(window(input, i)));
-        valid = vandq_u8(valid, v);
-
-        let zero = vdupq_n_u8(0);
-        store(window_mut(dst, o), pack([v, zero, zero, zero])[0]);
-
-        i += 16;
-        o += 12;
+    // Errors are only gathered here and checked once at the end. The last
+    // step of either loop ends at `body`, rewriting part of the one before.
+    let mut valid = vdupq_n_u8(0xFF);
+    if body >= 64 {
+        let blocks = body / 64;
+        let (src, _) = input[..blocks * 64].as_chunks::<64>();
+        let (out, _) = dst[..blocks * 48].as_chunks_mut::<48>();
+        for (src, out) in src.iter().zip(out) {
+            valid = decode_block(lo, hi, src, out, valid);
+        }
+        if !body.is_multiple_of(64) {
+            let at = body - 64;
+            valid = decode_block(lo, hi, window(input, at), window_mut(dst, at / 4 * 3), valid);
+        }
+    } else {
+        let mut i = 0;
+        loop {
+            let at = i.min(body - 16);
+            valid = decode_quarter(lo, hi, window(input, at), window_mut(dst, at / 4 * 3), valid);
+            i = at + 16;
+            if i == body {
+                break;
+            }
+        }
     }
 
     if vminvq_u8(valid) < 0xC0 {
         return Err(Error::InvalidCharacter);
     }
 
-    Ok(o + scalar::decode_slice(config, &input[i..], &mut dst[o..])?)
+    let o = body / 4 * 3;
+    Ok(o + scalar::decode_slice(config, &input[body..], &mut dst[o..])?)
 }
 }

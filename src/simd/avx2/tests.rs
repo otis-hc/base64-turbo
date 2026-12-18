@@ -36,28 +36,26 @@ fn avx2_decode_lut_matches_scalar() {
     let avx2 = require_avx2!();
     for config in [STD, URL] {
         for byte in 0..=u8::MAX {
-            let mut input = [byte; 36];
-            input[32..].copy_from_slice(b"AAAA");
+            let mut input = [byte; 40];
+            input[32..].fill(b'A');
 
-            let mut avx2_out = [0u8; 27];
-            let mut scalar_out = [0u8; 24];
+            let mut avx2_out = [0u8; 30];
+            let mut scalar_out = [0u8; 30];
             let vector = decode_slice_avx2(avx2, &config, &input, &mut avx2_out);
-            let scalar = crate::scalar::decode_slice(&config, &input[..32], &mut scalar_out);
+            let scalar = crate::scalar::decode_slice(&config, &input, &mut scalar_out);
 
-            match scalar {
-                Ok(n) => {
-                    assert_eq!(vector, Ok(n + 3), "byte {byte:#04x}, {config:?}");
-                    assert_eq!(avx2_out[..n], scalar_out[..n], "byte {byte:#04x}");
-                }
-                Err(e) => assert_eq!(vector, Err(e), "byte {byte:#04x}, {config:?}"),
+            assert_eq!(vector, scalar, "byte {byte:#04x}, {config:?}");
+            if scalar.is_ok() {
+                assert_eq!(avx2_out, scalar_out, "byte {byte:#04x}, {config:?}");
             }
         }
     }
 }
 
 /// Every non-alphabet byte (including `>= 0x80`, which only the
-/// high-nibble guard catches) in the wide tier, the single tier and the
-/// scalar tail. 700 bytes encode to 936 characters.
+/// high-nibble guard catches) in the wide tier, the single tier, the vector
+/// ending before the final quad, and the scalar tail. 700 bytes encode to
+/// 936 characters; only that last vector reads 928..932.
 #[test]
 fn avx2_decode_rejects_invalid_in_every_tier() {
     let avx2 = require_avx2!();
@@ -66,15 +64,16 @@ fn avx2_decode_rejects_invalid_in_every_tier() {
             &config,
             |c, i, d| decode_slice_avx2(avx2, c, i, d),
             700,
-            &[0, 1, 31, 127, 128, 500, 895, 927, 935],
+            &[0, 1, 31, 127, 128, 500, 895, 927, 931, 935],
         );
     }
 }
 
 #[test]
 fn avx2_non_temporal_store_matches_regular_store() {
-    const ROUNDS: usize = ENC_UNROLL;
-    const INPUT_LEN: usize = ENC_ROUND_IN * ROUNDS + (ENC_VEC - ENC_ROUND_IN);
+    // Two blocks, so the pipelined loop runs, not only its last block.
+    const ROUNDS: usize = 2 * ENC_UNROLL;
+    const INPUT_LEN: usize = ENC_ROUND_IN * ROUNDS;
     const OUTPUT_LEN: usize = ENC_ROUND_OUT * ROUNDS;
 
     kernel! { "avx2" =>

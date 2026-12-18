@@ -11,21 +11,21 @@ use cpu_dispatch::{cast, kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permutevar8x32_epi32,
-    _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi8,
-    _mm256_subs_epu8, _mm256_testz_si256,
+    __m128i, __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
+    _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32,
+    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    _mm256_sub_epi8, _mm256_subs_epu8, _mm256_testz_si256,
 };
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_permutevar8x32_epi32,
-    _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi8,
-    _mm256_subs_epu8, _mm256_testz_si256,
+    __m128i, __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
+    _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_epi8, _mm256_set1_epi8, _mm256_set1_epi32,
+    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    _mm256_sub_epi8, _mm256_subs_epu8, _mm256_testz_si256,
 };
 
 #[cfg(test)]
@@ -48,19 +48,14 @@ fn nt_store_min() -> usize {
 // tier only with two iterations to amortize the call (one costs ~9% at 256 B).
 // Decode plateaus from 3 vectors; 8 spills the LUTs.
 const ENC_UNROLL: usize = 8;
-const ENC_WIDE_MIN_ROUNDS: usize = 2 * ENC_UNROLL;
+const ENC_WIDE_MIN_ROUNDS: usize = 3 * ENC_UNROLL;
 const DEC_UNROLL: usize = 4;
 
 // Strides.
 
-/// Input bytes an encode round consumes: the middle of a 32-byte load,
-/// starting [`ENC_LEAD`] bytes in.
+/// Input bytes an encode round consumes, as two 16-byte loads 8 apart.
 const ENC_ROUND_IN: usize = 24;
 const ENC_ROUND_OUT: usize = 32;
-const ENC_VEC: usize = 32;
-const ENC_LEAD: usize = 4;
-/// The first round permutes its own lead in, so `src` advances by only 20.
-const ENC_FIRST_ADVANCE: usize = ENC_ROUND_IN - ENC_LEAD;
 
 const DEC_BLOCK_IN: usize = 32;
 const DEC_BLOCK_OUT: usize = 24;
@@ -103,8 +98,8 @@ fn encode_constants_avx2<const URL: bool>() -> EncodeConstantsAvx2 {
 
     EncodeConstantsAvx2 {
         reshuffle: _mm256_set_epi8(
-            10, 11, 9, 10, 7, 8, 6, 7, 4, 5, 3, 4, 1, 2, 0, 1, 14, 15, 13, 14, 11, 12, 10, 11, 8,
-            9, 7, 8, 5, 6, 4, 5,
+            14, 15, 13, 14, 11, 12, 10, 11, 8, 9, 7, 8, 5, 6, 4, 5, 10, 11, 9, 10, 7, 8, 6, 7, 4,
+            5, 3, 4, 1, 2, 0, 1,
         ),
         // `black_box` stops LLVM turning these power-of-two multiplies into
         // shift/blend sequences on the saturated shuffle port (-23..43%).
@@ -117,7 +112,7 @@ fn encode_constants_avx2<const URL: bool>() -> EncodeConstantsAvx2 {
     }
 }
 
-/// Encodes the middle 24 bytes of a 32-byte load into 32 characters.
+/// Encodes a [`load_round`] into 32 characters.
 ///
 /// The two multiplies move each group's four 6-bit fields into their own bytes,
 /// at disjoint bit positions, so one `or` merges them.
@@ -135,99 +130,114 @@ fn encode_vec_avx2(input: __m256i, k: &EncodeConstantsAvx2) -> __m256i {
     _mm256_add_epi8(indices, _mm256_shuffle_epi8(k.translate, lut_idx))
 }
 
-/// The wide tier: as many [`ENC_UNROLL`]-round blocks as fill `dst`, reading
-/// `src` from its start. `src` must hold every block's last 32-byte load.
+/// A round's 24 bytes: the first 12 at lane 0's start, the last 12 at lane
+/// 1's end. Reads nothing past the round, so rounds need no lead or margin.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_round(round: &[u8; ENC_ROUND_IN]) -> __m256i {
+    let lo: __m128i = load(window(round, 0));
+    let hi: __m128i = load(window(round, 8));
+    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi)
+}
+
+/// The wide tier: whole [`ENC_UNROLL`]-round blocks, each loading all its
+/// rounds before encoding any.
 ///
 /// Out of line on purpose: inlined, register pressure sinks the loads into the
 /// arithmetic and reloads constants inside the loop (-15% at 64 KiB).
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 fn encode_wide_avx2<const NT: bool>(src: &[u8], dst: &mut [u8], k: &EncodeConstantsAvx2) {
-    let (blocks, _) = dst.as_chunks_mut::<{ ENC_ROUND_OUT * ENC_UNROLL }>();
+    let (blocks_in, _) = src.as_chunks::<{ ENC_ROUND_IN * ENC_UNROLL }>();
+    let (blocks_out, _) = dst.as_chunks_mut::<{ ENC_ROUND_OUT * ENC_UNROLL }>();
     if NT {
-        let count = blocks.len();
-        let out = blocks.as_flattened_mut().as_chunks_mut::<ENC_ROUND_OUT>().0;
+        let out = blocks_out
+            .as_flattened_mut()
+            .as_chunks_mut::<ENC_ROUND_OUT>()
+            .0;
         stream256_with(out, |stream| {
-            for n in 0..count {
-                for raw in load_block(src, n) {
+            for block in blocks_in {
+                for raw in load_block(block) {
                     stream.push(encode_vec_avx2(raw, k));
                 }
             }
         });
-    } else {
-        for (n, out) in blocks.iter_mut().enumerate() {
-            let out = out.as_chunks_mut::<ENC_ROUND_OUT>().0;
-            for (raw, out) in load_block(src, n).into_iter().zip(out) {
-                store(out, encode_vec_avx2(raw, k));
-            }
+    } else if let Some((last, outs)) = blocks_out.split_last_mut() {
+        // Each block's loads are issued before the previous block's stores,
+        // so they never wait on store-address disambiguation.
+        let mut raw = load_block(&blocks_in[0]);
+        for (out, next) in outs.iter_mut().zip(&blocks_in[1..]) {
+            let next = load_block(next);
+            store_block(out, raw, k);
+            raw = next;
         }
+        store_block(last, raw, k);
     }
 }
 
-/// The 32-byte loads of the wide tier's block `n`, all issued before any is
-/// encoded.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn load_block(src: &[u8], n: usize) -> [__m256i; ENC_UNROLL] {
-    const BLOCK_IN: usize = ENC_ROUND_IN * (ENC_UNROLL - 1) + ENC_VEC;
-    let block = window::<BLOCK_IN>(src, ENC_ROUND_IN * ENC_UNROLL * n);
-    let mut chunk = [_mm256_setzero_si256(); ENC_UNROLL];
-    for (i, slot) in chunk.iter_mut().enumerate() {
-        *slot = load(window(block, ENC_ROUND_IN * i));
+fn store_block(
+    out: &mut [u8; ENC_ROUND_OUT * ENC_UNROLL],
+    raw: [__m256i; ENC_UNROLL],
+    k: &EncodeConstantsAvx2,
+) {
+    for (raw, out) in raw.into_iter().zip(out.as_chunks_mut::<ENC_ROUND_OUT>().0) {
+        store(out, encode_vec_avx2(raw, k));
     }
-    chunk
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn load_block(block: &[u8; ENC_ROUND_IN * ENC_UNROLL]) -> [__m256i; ENC_UNROLL] {
+    let mut raw = [_mm256_setzero_si256(); ENC_UNROLL];
+    for (slot, round) in raw.iter_mut().zip(block.as_chunks::<ENC_ROUND_IN>().0) {
+        *slot = load_round(round);
+    }
+    raw
 }
 
 #[target_feature(enable = "avx2")]
 fn encode_impl_avx2<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u8]) {
-    let len = input.len();
-    // The next round's load starts at `input[i]` and its output at `dst[o]`.
-    let (mut i, mut o) = (0, 0);
-
     let k = encode_constants_avx2::<URL>();
+    let rounds = input.len() / ENC_ROUND_IN;
 
-    if len >= ENC_VEC {
-        let rounds = (len - ENC_LEAD) / ENC_ROUND_IN;
-
-        // Steady-state rounds encode the middle 24 bytes of their load; the
-        // first has no 4 bytes to its left, so it permutes its load down one
-        // dword instead.
-        let first = load(window(input, 0));
-        let first = _mm256_permutevar8x32_epi32(first, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
-        store(window_mut(dst, 0), encode_vec_avx2(first, &k));
-        i += ENC_FIRST_ADVANCE;
-        o += ENC_ROUND_OUT;
-
-        let mut remaining = rounds - 1;
-
-        if remaining >= ENC_WIDE_MIN_ROUNDS {
-            let wide = remaining - (remaining % ENC_UNROLL);
-            // Every store is at `dst + 32 * n`, so one check covers all.
-            let stream = len >= nt_store_min() && dst.as_ptr().addr().is_multiple_of(16);
-            let out = &mut dst[o..o + ENC_ROUND_OUT * wide];
-            if stream {
-                encode_wide_avx2::<true>(&input[i..], out, &k);
-            } else {
-                encode_wide_avx2::<false>(&input[i..], out, &k);
-            }
-            i += ENC_ROUND_IN * wide;
-            o += ENC_ROUND_OUT * wide;
-            remaining -= wide;
+    let mut done = 0;
+    if rounds >= ENC_WIDE_MIN_ROUNDS {
+        done = rounds - rounds % ENC_UNROLL;
+        // Every store is at `dst + 32 * n`, so one check covers all.
+        let stream = input.len() >= NT_STORE_MIN_LEN
+            && input.len() >= nt_store_min()
+            && dst.as_ptr().addr().is_multiple_of(16);
+        let (src, out) = (
+            &input[..ENC_ROUND_IN * done],
+            &mut dst[..ENC_ROUND_OUT * done],
+        );
+        if stream {
+            encode_wide_avx2::<true>(src, out, &k);
+        } else {
+            encode_wide_avx2::<false>(src, out, &k);
         }
-
-        while remaining > 0 {
-            let chars = encode_vec_avx2(load(window(input, i)), &k);
-            store(window_mut(dst, o), chars);
-
-            i += ENC_ROUND_IN;
-            o += ENC_ROUND_OUT;
-            remaining -= 1;
-        }
-
-        // Repay the first round's short advance.
-        i += ENC_LEAD;
     }
 
+    let (mut i, mut o) = (ENC_ROUND_IN * rounds, ENC_ROUND_OUT * rounds);
+    let (src, _) = input[ENC_ROUND_IN * done..i].as_chunks::<ENC_ROUND_IN>();
+    let (out, _) = dst[ENC_ROUND_OUT * done..o].as_chunks_mut::<ENC_ROUND_OUT>();
+    for (round, out) in src.iter().zip(out) {
+        store(out, encode_vec_avx2(load_round(round), &k));
+    }
+
+    // Four or more whole groups left get one more round, ending at the last
+    // of them and rewriting part of the one before; fewer are cheaper in
+    // scalar.
+    let groups = (input.len() - i) / 3;
+    if rounds > 0 && groups >= 4 {
+        (i, o) = (i + 3 * groups, o + 4 * groups);
+        store(
+            window_mut(dst, o - ENC_ROUND_OUT),
+            encode_vec_avx2(load_round(window(input, i - ENC_ROUND_IN)), &k),
+        );
+    }
     scalar::encode_slice(config, &input[i..], &mut dst[o..]);
 }
 
@@ -397,12 +407,15 @@ fn decode_impl_avx2<const URL: bool>(
     // Two 16-byte stores, 12 bytes apart: 24 bytes of output, and 4 more
     // that the next store or the tail overwrites.
     macro_rules! pack_and_store {
-        ($indices:expr, $at:expr) => {{
+        ($indices:expr, $at:expr) => {
+            pack_and_store!($indices, dst, $at)
+        };
+        ($indices:expr, $dst:expr, $at:expr) => {{
             let m = _mm256_maddubs_epi16($indices, pack_l1);
             let p = _mm256_madd_epi16(m, pack_l2);
             let out = _mm256_shuffle_epi8(p, pack_shuffle);
 
-            let span = window_mut::<DEC_STORE_SPAN>(dst, $at);
+            let span = window_mut::<DEC_STORE_SPAN>($dst, $at);
             store(window_mut(span, 0), _mm256_castsi256_si128(out));
             store(
                 window_mut(span, DEC_PACK_LANE_OFF),
@@ -422,12 +435,15 @@ fn decode_impl_avx2<const URL: bool>(
 
     // Each vector goes all the way to its store before the next is loaded;
     // holding all of them live runs out of registers.
+    // One bounds check per side and block; offsets within are constant.
     while i < aligned_len_wide {
+        let src = window::<{ DEC_BLOCK_IN * DEC_UNROLL }>(input, i);
+        let out = window_mut::<{ DEC_BLOCK_OUT * (DEC_UNROLL - 1) + DEC_STORE_SPAN }>(dst, o);
         for j in 0..DEC_UNROLL {
-            let raw = load(window(input, i + DEC_BLOCK_IN * j));
+            let raw = load(window(src, DEC_BLOCK_IN * j));
             let (indices, err) = decode_vec!(raw);
             err_acc = _mm256_or_si256(err_acc, err);
-            pack_and_store!(indices, o + DEC_BLOCK_OUT * j);
+            pack_and_store!(indices, out, DEC_BLOCK_OUT * j);
         }
 
         i += DEC_BLOCK_IN * DEC_UNROLL;
@@ -443,6 +459,24 @@ fn decode_impl_avx2<const URL: bool>(
 
         i += DEC_BLOCK_IN;
         o += DEC_BLOCK_OUT;
+    }
+
+    // One more vector ending before the final quad, which may hold padding,
+    // rewriting part of the last; its exact 24-byte store has no overhang.
+    let body = len.saturating_sub(1) / 4 * 4;
+    if body >= DEC_BLOCK_IN && i < body {
+        let at = body - DEC_BLOCK_IN;
+        let (indices, err) = decode_vec!(load(window(input, at)));
+        err_acc = _mm256_or_si256(err_acc, err);
+        let packed = _mm256_shuffle_epi8(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(indices, pack_l1), pack_l2),
+            pack_shuffle,
+        );
+        let bytes: [u8; 32] = cast(packed);
+        let out = window_mut::<DEC_BLOCK_OUT>(dst, at / 4 * 3);
+        out[..12].copy_from_slice(&bytes[..12]);
+        out[12..].copy_from_slice(&bytes[16..28]);
+        (i, o) = (body, body / 4 * 3);
     }
 
     if _mm256_testz_si256(err_acc, err_acc) != 1 {

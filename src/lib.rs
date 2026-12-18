@@ -4,8 +4,9 @@
 //! its SIMD kernels proven by the [Kani](https://github.com/model-checking/kani)
 //! model checker.
 //!
-//! The best kernel is picked per call: **AVX-512 VBMI** or **AVX2** on x86 via
-//! runtime detection, **NEON** on `aarch64`, and a table-driven scalar kernel in
+//! The best kernel is picked per call: **AVX-512 VBMI**, **AVX2** or
+//! **SSSE3** on x86 via runtime detection, **NEON** on `aarch64`, **SIMD128**
+//! on `wasm32` when enabled at build time, and a table-driven scalar kernel in
 //! safe Rust everywhere else. `no_std` is supported.
 //!
 //! ## Usage
@@ -53,8 +54,8 @@
 //! # }
 //! ```
 //!
-//! Scalar, AVX-512 VBMI and NEON run custom alphabets at full speed; AVX2
-//! falls back to scalar for them. See [`Engine::custom`].
+//! Scalar, AVX-512 VBMI and NEON run custom alphabets at full speed; AVX2,
+//! SSSE3 and SIMD128 fall back to scalar for them. See [`Engine::custom`].
 //!
 //! ## Padding
 //!
@@ -69,7 +70,8 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | Yes | `String`/`Vec` APIs. The slice APIs and every SIMD kernel work without it. |
-//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled where the target has SSE2 or NEON; each returns `None` where the CPU lacks it. |
+//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled where the target has SSE2, NEON or SIMD128; each returns `None` where the CPU lacks it. |
+//! | **`wasm-simd`** | No | SIMD128 kernels on `wasm32`, with no target flag. The module then loads only on engines with SIMD. No effect on other targets. |
 //!
 //! ## Selecting a Backend
 //!
@@ -83,11 +85,25 @@
 //! RUSTFLAGS='-C target-feature=+avx512f,+avx512bw,+avx512vbmi' cargo build
 //! ```
 //!
+//! WebAssembly has no runtime detection: an engine without SIMD rejects the
+//! whole module. The SIMD128 kernels are compiled in where the `wasm-simd`
+//! feature or the target enables `simd128`; otherwise wasm runs scalar.
+//! The `relaxed-simd` target feature, a build flag only, swaps in its swizzle
+//! and dot product, which skip the index fix-ups engines add on x86. Output is
+//! identical, but Safari ships relaxed SIMD only behind a flag and won't load
+//! such a module.
+//!
+//! ```text
+//! cargo build --target wasm32-unknown-unknown --features wasm-simd
+//! RUSTFLAGS='-C target-feature=+simd128,+relaxed-simd' cargo build --target wasm32-unknown-unknown
+//! ```
+//!
 //! The kernels themselves are safe code: a kernel is entered only with a
 //! token that exists where its CPU features are enabled or detected, and every
 //! vector load and store moves a whole array of exactly its width. The crate
 //! is `#![forbid(unsafe_code)]`: detection, kernel entry and every vector move
-//! come from [`cpu_dispatch`](https://docs.rs/cpu-dispatch).
+//! come from [`cpu_dispatch`](https://docs.rs/cpu-dispatch). On wasm none of
+//! them needs `unsafe`, so SIMD128 uses neither tokens nor `cpu_dispatch`.
 //!
 //! ## Safety & Verification
 //!
@@ -112,14 +128,22 @@ mod scalar;
 // can't enable SSE or NEON in a kernel (rust-lang/rust#117938, #134375).
 #[cfg(any(
     target_feature = "sse2",
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    )
 ))]
 mod simd;
 
 /// No vector kernels on this target: every call runs scalar.
 #[cfg(not(any(
     target_feature = "sse2",
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    )
 )))]
 mod simd {
     use crate::{Config, Error};

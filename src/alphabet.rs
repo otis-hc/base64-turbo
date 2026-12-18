@@ -8,8 +8,8 @@ const STANDARD_CHARS: &[u8; 64] =
 const URL_SAFE_CHARS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// AVX2 maps characters arithmetically from the RFC 4648 layout, so it can
-/// only serve the two built-in kinds.
+/// AVX2, SSSE3 and SIMD128 map characters arithmetically from the RFC 4648
+/// layout, so they can only serve the two built-in kinds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Standard,
@@ -185,14 +185,26 @@ impl Alphabet {
         &self.shifted
     }
 
-    /// Whether the AVX2 kernels can serve this alphabet.
-    #[cfg(target_feature = "sse2")]
+    /// Whether the AVX2, SSSE3 and SIMD128 kernels can serve this alphabet.
+    #[cfg(any(
+        target_feature = "sse2",
+        all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        )
+    ))]
     #[inline]
     pub(crate) const fn has_arithmetic_kernels(&self) -> bool {
         !matches!(self.kind, Kind::Custom)
     }
 
-    #[cfg(target_feature = "sse2")]
+    #[cfg(any(
+        target_feature = "sse2",
+        all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        )
+    ))]
     #[inline]
     pub(crate) const fn is_url_safe(&self) -> bool {
         matches!(self.kind, Kind::UrlSafe)

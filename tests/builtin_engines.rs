@@ -100,6 +100,9 @@ fn length_helpers() {
         }
         // Only a fabricated length gets here; a real slice's 4/3 still fits.
         assert_eq!(engine.encoded_len(usize::MAX), usize::MAX);
+        for len in [usize::MAX - 1, usize::MAX] {
+            assert_eq!(engine.decoded_len_estimate(len), (usize::MAX / 4 + 1) * 3);
+        }
     }
 }
 
@@ -234,6 +237,8 @@ mod raw_kernels {
             |e, i, d| Some(e.decode_scalar(i, d)),
         ),
         #[cfg(target_feature = "sse2")]
+        ("ssse3", Engine::encode_ssse3, Engine::decode_ssse3),
+        #[cfg(target_feature = "sse2")]
         ("avx2", Engine::encode_avx2, Engine::decode_avx2),
         #[cfg(target_feature = "sse2")]
         (
@@ -243,6 +248,11 @@ mod raw_kernels {
         ),
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         ("neon", Engine::encode_neon, Engine::decode_neon),
+        #[cfg(all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        ))]
+        ("simd128", Engine::encode_simd128, Engine::decode_simd128),
     ];
 
     /// Each raw kernel encodes like the reference, and decodes padded input

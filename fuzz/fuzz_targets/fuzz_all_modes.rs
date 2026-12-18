@@ -47,6 +47,8 @@ const KERNELS: &[(&str, RawEncode, RawDecode)] = &[
         |e, i, d| Some(e.decode_scalar(i, d)),
     ),
     #[cfg(target_feature = "sse2")]
+    ("ssse3", Engine::encode_ssse3, Engine::decode_ssse3),
+    #[cfg(target_feature = "sse2")]
     ("avx2", Engine::encode_avx2, Engine::decode_avx2),
     #[cfg(target_feature = "sse2")]
     (

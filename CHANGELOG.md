@@ -8,7 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.6.3
+
+### Added
+
+* SIMD128 kernels for `wasm32`, compiled in by the new `wasm-simd` feature
+  or the `simd128` target feature; wasm has no runtime detection. Built-in
+  alphabets only, as on AVX2. With the `relaxed-simd` target feature they use
+  the relaxed swizzle and dot product, which skip the index fix-ups engines
+  add on x86. In V8 on Coffee Lake at 64 KiB, against scalar: encode 2.5x
+  and decode 3.4x, or 2.7x and 3.7x with relaxed SIMD.
+* `unstable`: `Engine::encode_simd128` and `Engine::decode_simd128`.
+* SSSE3 kernels for x86 CPUs without AVX2, picked at runtime from 48 bytes,
+  where they overtake scalar. Built-in alphabets only, as on AVX2. On Coffee
+  Lake at 64 KiB, against scalar: encode 2.2x and decode 3.0x.
+* `unstable`: `Engine::encode_ssse3` and `Engine::decode_ssse3`.
+
+### Fixed
+
+* `Engine::decoded_len_estimate` no longer underestimates unpadded output
+  for lengths `usize::MAX - 1` and `usize::MAX`.
 
 ### Changed
 
@@ -18,9 +37,27 @@ compatible.
 * The `std` feature enables `cpu-dispatch/std`, which detects CPU features
   through `std_detect` on `AArch64` Windows, Apple systems, FreeBSD and
   OpenBSD.
+* AVX2 encode reads no byte past its input: each round loads its 24 bytes
+  as two 16-byte halves, so the first-round permute and the read-ahead are
+  gone. The block loop issues the next block's loads before its stores, and
+  a final overlapping round replaces up to 7 scalar groups. On Coffee Lake:
+  8% fewer cycles at 64 KiB, 9% at 192 and 384 bytes.
+* AVX2 decode ends with one overlapping vector before the final quad instead
+  of a scalar tail: 2-18% fewer cycles from 48 bytes up on Coffee Lake.
+* NEON decode loads with `ld4` and stores with `st3`, and inputs from 25 to
+  63 characters run in 16-character quarters; below that scalar is as fast.
+  On Graviton4: 3-8% faster from 100 bytes, 5-19% from 24 to 64 bytes.
+* `Error` is `#[repr(usize)]`, so `size_of::<Error>()` is now 8 on 64-bit
+  targets. `Result<usize, Error>` then returns in registers instead of
+  through memory, which stalled small decodes on a store-forwarding miss:
+  up to 19% fewer cycles at 32-64 characters on Graviton4, 6-8% on Coffee
+  Lake.
 
 ### Internal
 
+* The AVX2 lookup table test now reaches the vector loop for every byte value.
+* `criterion` is a dev-dependency only off wasm, so the tests build and run
+  on `wasm32-wasip1`.
 * The per-call kernel choice lives in `simd::{encode, decode}`, which return
   `None` where scalar runs; targets without vector kernels get a stub module.
   `Engine` no longer carries architecture `cfg`s outside the `unstable` raw

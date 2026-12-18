@@ -157,7 +157,7 @@ impl Engine {
     #[inline]
     #[must_use]
     pub const fn decoded_len_estimate(&self, encoded_len: usize) -> usize {
-        encoded_len.saturating_add(3) / 4 * 3
+        encoded_len.div_ceil(4) * 3
     }
 
     /// Encodes `input` into `output` without allocating.
@@ -391,6 +391,53 @@ impl Engine {
         ))
     }
 
+    /// Encodes with the SSSE3 kernel directly. Custom alphabets fall back to
+    /// scalar.
+    ///
+    /// Returns `None`, writing nothing, where this CPU has no SSSE3.
+    ///
+    /// # Panics
+    ///
+    /// If `dst` is shorter than [`Engine::encoded_len`].
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
+    #[must_use]
+    pub fn encode_ssse3(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
+        let ssse3 = simd::Ssse3::get()?;
+        if self.config.alphabet.has_arithmetic_kernels() {
+            simd::ssse3::encode_slice_ssse3(ssse3, &self.config, input, dst);
+        } else {
+            scalar::encode_slice(&self.config, input, dst);
+        }
+        Some(())
+    }
+
+    /// Decodes with the SSSE3 kernel directly. Custom alphabets and
+    /// pad-indifferent engines fall back to scalar.
+    ///
+    /// Returns `None`, writing nothing, where this CPU has no SSSE3.
+    ///
+    /// # Panics
+    ///
+    /// If `dst` is shorter than [`Engine::decoded_len_estimate`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// valid Base64.
+    #[cfg(all(feature = "unstable", target_feature = "sse2"))]
+    pub fn decode_ssse3(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
+        let ssse3 = simd::Ssse3::get()?;
+        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            return Some(self.decode_scalar_any(input, dst));
+        }
+        Some(simd::ssse3::decode_slice_ssse3(
+            ssse3,
+            &self.config,
+            input,
+            dst,
+        ))
+    }
+
     /// Encodes with the AVX-512 VBMI kernel directly.
     ///
     /// Returns `None`, writing nothing, where this CPU lacks any of
@@ -471,6 +518,59 @@ impl Engine {
         }
         Some(simd::neon::decode_slice_neon(
             neon,
+            &self.config,
+            input,
+            dst,
+        ))
+    }
+
+    /// Encodes with the SIMD128 kernel directly. Custom alphabets fall back
+    /// to scalar.
+    ///
+    /// Always `Some`: wasm has no runtime detection, so this exists only where
+    /// the target or the `wasm-simd` feature enables `simd128`.
+    ///
+    /// # Panics
+    ///
+    /// If `dst` is shorter than [`Engine::encoded_len`].
+    #[cfg(all(
+        feature = "unstable",
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    ))]
+    #[must_use]
+    pub fn encode_simd128(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
+        if self.config.alphabet.has_arithmetic_kernels() {
+            simd::simd128::encode_slice_simd128(&self.config, input, dst);
+        } else {
+            scalar::encode_slice(&self.config, input, dst);
+        }
+        Some(())
+    }
+
+    /// Decodes with the SIMD128 kernel directly. Custom alphabets and
+    /// pad-indifferent engines fall back to scalar.
+    ///
+    /// Always `Some`, as [`Engine::encode_simd128`].
+    ///
+    /// # Panics
+    ///
+    /// If `dst` is shorter than [`Engine::decoded_len_estimate`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidLength`] or [`Error::InvalidCharacter`] if `input` is not
+    /// valid Base64.
+    #[cfg(all(
+        feature = "unstable",
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    ))]
+    pub fn decode_simd128(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
+        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            return Some(self.decode_scalar_any(input, dst));
+        }
+        Some(simd::simd128::decode_slice_simd128(
             &self.config,
             input,
             dst,

@@ -1,6 +1,6 @@
 [package]
 name = "base64-turbo"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
@@ -22,13 +22,13 @@ exclude = ["fuzz"]
 default = ["std"]
 std = ["cpu-dispatch/std"]
 unstable = []
+wasm-simd = []
 
 [dependencies]
 cpu-dispatch = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"
-criterion = { version = "0.8", features = ["html_reports"] }
 base64 = "0.23"
 base64-simd = "0.8"
 base64-ng = { version = "2", features = ["simd"] }
@@ -36,6 +36,10 @@ encodify = "1"
 # Turbo-Base64 (C) competitor. Compiles to stubs unless a checkout is present;
 # see benches/tb64-sys/README.md.
 tb64-sys = { path = "benches/tb64-sys" }
+
+# Rayon, a default feature, rejects wasm; the unit and integration tests run there.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [lints.rust]
 warnings = "deny"

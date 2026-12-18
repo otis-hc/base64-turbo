@@ -1,7 +1,8 @@
 //! Vector kernels, the per-call choice among them, and the pieces they share.
 //!
 //! Kernels index their buffers like any safe code, and move whole arrays in
-//! and out of registers with `cpu_dispatch`, which holds every `unsafe`.
+//! and out of registers with `cpu_dispatch`, which holds every `unsafe`. On
+//! wasm neither detection nor lane moves need `unsafe`.
 
 use crate::{Config, Error};
 
@@ -11,11 +12,18 @@ pub(crate) mod avx2;
 pub(crate) mod avx512_vbmi;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
-
+#[cfg(all(
+    target_arch = "wasm32",
+    any(target_feature = "simd128", feature = "wasm-simd")
+))]
+pub(crate) mod simd128;
 #[cfg(target_feature = "sse2")]
-pub(crate) use cpu_dispatch::tier::Avx2;
+pub(crate) mod ssse3;
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) use cpu_dispatch::tier::Neon;
+#[cfg(target_feature = "sse2")]
+pub(crate) use cpu_dispatch::tier::{Avx2, Ssse3};
 /// AVX-512 F, BW and VBMI.
 #[cfg(target_feature = "sse2")]
 pub(crate) type Avx512Vbmi =
@@ -26,7 +34,13 @@ mod testutil;
 
 // A kernel is entered only once it beats scalar, which is not the same as
 // its vector width. Thresholds are measured through the public API:
-// AVX2 on Coffee Lake, VBMI on Zen 5.
+// AVX2 on Coffee Lake, VBMI on Zen 5, SIMD128 in V8 on Coffee Lake.
+// SSSE3 was measured on Coffee Lake too, as no AWS instance lacks AVX2; it
+// never beats AVX2, so it only serves CPUs without it.
+
+/// Where SSSE3 overtakes scalar, for encode and decode alike.
+#[cfg(target_feature = "sse2")]
+const SSSE3_MIN: usize = 48;
 
 /// Encodes with the best vector kernel for this CPU and input length, or
 /// returns `None`, writing nothing, where scalar is faster.
@@ -47,6 +61,13 @@ pub(crate) fn encode(config: &Config, input: &[u8], dst: &mut [u8]) -> Option<()
         && let Some(avx2) = Avx2::get()
     {
         avx2::encode_slice_avx2(avx2, config, input, dst);
+        return Some(());
+    }
+    if len >= SSSE3_MIN
+        && config.alphabet.has_arithmetic_kernels()
+        && let Some(ssse3) = Ssse3::get()
+    {
+        ssse3::encode_slice_ssse3(ssse3, config, input, dst);
         return Some(());
     }
     None
@@ -76,6 +97,12 @@ pub(crate) fn decode(
     {
         return Some(avx2::decode_slice_avx2(avx2, config, input, dst));
     }
+    if len >= SSSE3_MIN
+        && config.alphabet.has_arithmetic_kernels()
+        && let Some(ssse3) = Ssse3::get()
+    {
+        return Some(ssse3::decode_slice_ssse3(ssse3, config, input, dst));
+    }
     None
 }
 
@@ -99,9 +126,41 @@ pub(crate) fn decode(
     input: &[u8],
     dst: &mut [u8],
 ) -> Option<Result<usize, Error>> {
-    // One 16-character block plus the 5-character read-ahead margin.
-    if input.len() >= 21 {
+    // Scalar is as fast up to 24 characters (Graviton4).
+    if input.len() >= 25 {
         return Some(neon::decode_slice_neon(Neon::get()?, config, input, dst));
+    }
+    None
+}
+
+/// Encodes with the SIMD128 kernel, or returns `None`, writing nothing, where
+/// scalar is faster.
+#[cfg(all(
+    target_arch = "wasm32",
+    any(target_feature = "simd128", feature = "wasm-simd")
+))]
+#[inline]
+pub(crate) fn encode(config: &Config, input: &[u8], dst: &mut [u8]) -> Option<()> {
+    if input.len() >= 48 && config.alphabet.has_arithmetic_kernels() {
+        simd128::encode_slice_simd128(config, input, dst);
+        return Some(());
+    }
+    None
+}
+
+/// As [`encode`], for decoding.
+#[cfg(all(
+    target_arch = "wasm32",
+    any(target_feature = "simd128", feature = "wasm-simd")
+))]
+#[inline]
+pub(crate) fn decode(
+    config: &Config,
+    input: &[u8],
+    dst: &mut [u8],
+) -> Option<Result<usize, Error>> {
+    if input.len() >= 24 && config.alphabet.has_arithmetic_kernels() {
+        return Some(simd128::decode_slice_simd128(config, input, dst));
     }
     None
 }
