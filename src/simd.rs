@@ -1,10 +1,10 @@
-//! Vector kernels and the pieces they share.
+//! Vector kernels, the per-call choice among them, and the pieces they share.
 //!
 //! Kernels index their buffers like any safe code, and move whole arrays in
 //! and out of registers with `cpu_dispatch`, which holds every `unsafe`.
 
-// Soft-float targets (`x86_64-unknown-none`, `*-uefi`, `aarch64-unknown-none-softfloat`)
-// can't enable SSE or NEON in a kernel (rust-lang/rust#117938, #134375).
+use crate::{Config, Error};
+
 #[cfg(target_feature = "sse2")]
 pub(crate) mod avx2;
 #[cfg(target_feature = "sse2")]
@@ -23,6 +23,88 @@ pub(crate) type Avx512Vbmi =
 
 #[cfg(test)]
 mod testutil;
+
+// A kernel is entered only once it beats scalar, which is not the same as
+// its vector width. Thresholds are measured through the public API:
+// AVX2 on Coffee Lake, VBMI on Zen 5.
+
+/// Encodes with the best vector kernel for this CPU and input length, or
+/// returns `None`, writing nothing, where scalar is faster.
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(crate) fn encode(config: &Config, input: &[u8], dst: &mut [u8]) -> Option<()> {
+    let len = input.len();
+    if len >= 16
+        && let Some(vbmi) = Avx512Vbmi::get()
+    {
+        avx512_vbmi::encode_slice_avx512_vbmi(vbmi, config, input, dst);
+        return Some(());
+    }
+    // Below 48 bytes AVX2 runs one vector round plus most of the scalar
+    // work, and loses to plain scalar.
+    if len >= 48
+        && config.alphabet.has_arithmetic_kernels()
+        && let Some(avx2) = Avx2::get()
+    {
+        avx2::encode_slice_avx2(avx2, config, input, dst);
+        return Some(());
+    }
+    None
+}
+
+/// As [`encode`], for decoding.
+#[cfg(target_feature = "sse2")]
+#[inline]
+pub(crate) fn decode(
+    config: &Config,
+    input: &[u8],
+    dst: &mut [u8],
+) -> Option<Result<usize, Error>> {
+    let len = input.len();
+    // Measured interleaved with an allocation, as real callers run it;
+    // a tight loop keeps the LUTs hot and puts the crossover lower.
+    if len >= 28
+        && let Some(vbmi) = Avx512Vbmi::get()
+    {
+        return Some(avx512_vbmi::decode_slice_avx512_vbmi(
+            vbmi, config, input, dst,
+        ));
+    }
+    if len >= 36
+        && config.alphabet.has_arithmetic_kernels()
+        && let Some(avx2) = Avx2::get()
+    {
+        return Some(avx2::decode_slice_avx2(avx2, config, input, dst));
+    }
+    None
+}
+
+/// Encodes with the NEON kernel, or returns `None`, writing nothing, where
+/// scalar is faster.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub(crate) fn encode(config: &Config, input: &[u8], dst: &mut [u8]) -> Option<()> {
+    if input.len() >= 16 {
+        neon::encode_slice_neon(Neon::get()?, config, input, dst);
+        return Some(());
+    }
+    None
+}
+
+/// As [`encode`], for decoding.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+pub(crate) fn decode(
+    config: &Config,
+    input: &[u8],
+    dst: &mut [u8],
+) -> Option<Result<usize, Error>> {
+    // One 16-character block plus the 5-character read-ahead margin.
+    if input.len() >= 21 {
+        return Some(neon::decode_slice_neon(Neon::get()?, config, input, dst));
+    }
+    None
+}
 
 /// `s[at..at + N]`, as an array; panics past the end, like indexing.
 #[inline]

@@ -20,11 +20,11 @@ exclude = ["fuzz"]
 
 [features]
 default = ["std"]
-std = []
+std = ["cpu-dispatch/std"]
 unstable = []
 
-[target.'cfg(any(target_feature = "sse2", all(target_arch = "aarch64", target_feature = "neon")))'.dependencies]
-cpu-dispatch = { version = "0.1.5", default-features = false }
+[dependencies]
+cpu-dispatch = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"

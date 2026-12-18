@@ -1,12 +1,6 @@
 //! [`Engine`], the built-in engines, and the per-call kernel dispatch.
 
-use crate::{Alphabet, Error, alphabet, scalar};
-
-#[cfg(any(
-    target_feature = "sse2",
-    all(target_arch = "aarch64", target_feature = "neon")
-))]
-use crate::simd;
+use crate::{Alphabet, Error, alphabet, scalar, simd};
 
 /// What the kernels need to know: the alphabet tables and the padding rule.
 #[derive(Debug, Clone, Copy)]
@@ -298,42 +292,11 @@ impl Engine {
         }
     }
 
-    // A kernel is entered only once it beats scalar, which is not the same as
-    // its vector width. Thresholds are measured through the public API:
-    // AVX2 on Coffee Lake, VBMI on Zen 5.
     #[inline]
     fn encode_dispatch(self, input: &[u8], dst: &mut [u8]) {
-        #[cfg(any(
-            target_feature = "sse2",
-            all(target_arch = "aarch64", target_feature = "neon")
-        ))]
-        let len = input.len();
-
-        #[cfg(target_feature = "sse2")]
-        {
-            if len >= 16
-                && let Some(vbmi) = simd::Avx512Vbmi::get()
-            {
-                return simd::avx512_vbmi::encode_slice_avx512_vbmi(vbmi, &self.config, input, dst);
-            }
-            // Below 48 bytes AVX2 runs one vector round plus most of the scalar
-            // work, and loses to plain scalar.
-            if len >= 48
-                && self.config.alphabet.has_arithmetic_kernels()
-                && let Some(avx2) = simd::Avx2::get()
-            {
-                return simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
-            }
+        if simd::encode(&self.config, input, dst).is_none() {
+            scalar::encode_slice(&self.config, input, dst);
         }
-
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if len >= 16
-            && let Some(neon) = simd::Neon::get()
-        {
-            return simd::neon::encode_slice_neon(neon, &self.config, input, dst);
-        }
-
-        scalar::encode_slice(&self.config, input, dst);
     }
 
     #[inline]
@@ -341,38 +304,8 @@ impl Engine {
         if self.decode_padding_indifferent {
             return scalar::decode_slice_forgiving(&self.config, input, dst);
         }
-        #[cfg(any(
-            target_feature = "sse2",
-            all(target_arch = "aarch64", target_feature = "neon")
-        ))]
-        let len = input.len();
-
-        #[cfg(target_feature = "sse2")]
-        {
-            // Measured interleaved with an allocation, as real callers run it;
-            // a tight loop keeps the LUTs hot and puts the crossover lower.
-            if len >= 28
-                && let Some(vbmi) = simd::Avx512Vbmi::get()
-            {
-                return simd::avx512_vbmi::decode_slice_avx512_vbmi(vbmi, &self.config, input, dst);
-            }
-            if len >= 36
-                && self.config.alphabet.has_arithmetic_kernels()
-                && let Some(avx2) = simd::Avx2::get()
-            {
-                return simd::avx2::decode_slice_avx2(avx2, &self.config, input, dst);
-            }
-        }
-
-        // One 16-character block plus the 5-character read-ahead margin.
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if len >= 21
-            && let Some(neon) = simd::Neon::get()
-        {
-            return simd::neon::decode_slice_neon(neon, &self.config, input, dst);
-        }
-
-        scalar::decode_slice(&self.config, input, dst)
+        simd::decode(&self.config, input, dst)
+            .unwrap_or_else(|| scalar::decode_slice(&self.config, input, dst))
     }
 
     /// Scalar decode honoring this engine's padding mode.
@@ -422,15 +355,13 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     #[must_use]
     pub fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        if let Some(avx2) = simd::Avx2::get() {
-            if self.config.alphabet.has_arithmetic_kernels() {
-                simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
-            } else {
-                scalar::encode_slice(&self.config, input, dst);
-            }
-            return Some(());
+        let avx2 = simd::Avx2::get()?;
+        if self.config.alphabet.has_arithmetic_kernels() {
+            simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
+        } else {
+            scalar::encode_slice(&self.config, input, dst);
         }
-        None
+        Some(())
     }
 
     /// Decodes with the AVX2 kernel directly. Custom alphabets and
@@ -448,18 +379,16 @@ impl Engine {
     /// valid Base64.
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        if let Some(avx2) = simd::Avx2::get() {
-            if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
-                return Some(self.decode_scalar_any(input, dst));
-            }
-            return Some(simd::avx2::decode_slice_avx2(
-                avx2,
-                &self.config,
-                input,
-                dst,
-            ));
+        let avx2 = simd::Avx2::get()?;
+        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+            return Some(self.decode_scalar_any(input, dst));
         }
-        None
+        Some(simd::avx2::decode_slice_avx2(
+            avx2,
+            &self.config,
+            input,
+            dst,
+        ))
     }
 
     /// Encodes with the AVX-512 VBMI kernel directly.
@@ -473,11 +402,9 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     #[must_use]
     pub fn encode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        if let Some(vbmi) = simd::Avx512Vbmi::get() {
-            simd::avx512_vbmi::encode_slice_avx512_vbmi(vbmi, &self.config, input, dst);
-            return Some(());
-        }
-        None
+        let vbmi = simd::Avx512Vbmi::get()?;
+        simd::avx512_vbmi::encode_slice_avx512_vbmi(vbmi, &self.config, input, dst);
+        Some(())
     }
 
     /// Decodes with the AVX-512 VBMI kernel directly. Pad-indifferent engines
@@ -496,18 +423,16 @@ impl Engine {
     /// valid Base64.
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        if let Some(vbmi) = simd::Avx512Vbmi::get() {
-            if self.decode_padding_indifferent {
-                return Some(self.decode_scalar_any(input, dst));
-            }
-            return Some(simd::avx512_vbmi::decode_slice_avx512_vbmi(
-                vbmi,
-                &self.config,
-                input,
-                dst,
-            ));
+        let vbmi = simd::Avx512Vbmi::get()?;
+        if self.decode_padding_indifferent {
+            return Some(self.decode_scalar_any(input, dst));
         }
-        None
+        Some(simd::avx512_vbmi::decode_slice_avx512_vbmi(
+            vbmi,
+            &self.config,
+            input,
+            dst,
+        ))
     }
 
     /// Encodes with the NEON kernel directly.
@@ -520,11 +445,9 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_arch = "aarch64", target_feature = "neon"))]
     #[must_use]
     pub fn encode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        if let Some(neon) = simd::Neon::get() {
-            simd::neon::encode_slice_neon(neon, &self.config, input, dst);
-            return Some(());
-        }
-        None
+        let neon = simd::Neon::get()?;
+        simd::neon::encode_slice_neon(neon, &self.config, input, dst);
+        Some(())
     }
 
     /// Decodes with the NEON kernel directly. Pad-indifferent engines, and
@@ -542,17 +465,15 @@ impl Engine {
     /// valid Base64.
     #[cfg(all(feature = "unstable", target_arch = "aarch64", target_feature = "neon"))]
     pub fn decode_neon(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        if let Some(neon) = simd::Neon::get() {
-            if self.decode_padding_indifferent {
-                return Some(self.decode_scalar_any(input, dst));
-            }
-            return Some(simd::neon::decode_slice_neon(
-                neon,
-                &self.config,
-                input,
-                dst,
-            ));
+        let neon = simd::Neon::get()?;
+        if self.decode_padding_indifferent {
+            return Some(self.decode_scalar_any(input, dst));
         }
-        None
+        Some(simd::neon::decode_slice_neon(
+            neon,
+            &self.config,
+            input,
+            dst,
+        ))
     }
 }

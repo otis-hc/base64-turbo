@@ -18,10 +18,10 @@ const fn config(alphabet: &'static Alphabet, padding: bool) -> Config {
     Config { alphabet, padding }
 }
 
-pub(crate) const STD: Config = config(crate::alphabet::builtin(false), true);
-pub(crate) const URL: Config = config(crate::alphabet::builtin(true), true);
-pub(crate) const STD_NO_PAD: Config = config(crate::alphabet::builtin(false), false);
-pub(crate) const URL_NO_PAD: Config = config(crate::alphabet::builtin(true), false);
+pub(crate) const STD: Config = config(&crate::alphabet::STANDARD_TABLE, true);
+pub(crate) const URL: Config = config(&crate::alphabet::URL_SAFE_TABLE, true);
+pub(crate) const STD_NO_PAD: Config = config(&crate::alphabet::STANDARD_TABLE, false);
+pub(crate) const URL_NO_PAD: Config = config(&crate::alphabet::URL_SAFE_TABLE, false);
 pub(crate) const BUILTINS: [Config; 4] = [STD, URL, STD_NO_PAD, URL_NO_PAD];
 
 /// bcrypt/crypt(3): shares no character position with RFC 4648 and lacks `A`,

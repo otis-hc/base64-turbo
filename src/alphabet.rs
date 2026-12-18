@@ -222,19 +222,3 @@ impl fmt::Debug for Alphabet {
 pub(crate) static STANDARD_TABLE: Alphabet = Alphabet::build(STANDARD_CHARS);
 
 pub(crate) static URL_SAFE_TABLE: Alphabet = Alphabet::build(URL_SAFE_CHARS);
-
-/// For the kernel tests, which enumerate the built-ins by flag.
-#[cfg(all(
-    test,
-    any(
-        target_feature = "sse2",
-        all(target_arch = "aarch64", target_feature = "neon")
-    )
-))]
-pub(crate) const fn builtin(url_safe: bool) -> &'static Alphabet {
-    if url_safe {
-        &URL_SAFE_TABLE
-    } else {
-        &STANDARD_TABLE
-    }
-}

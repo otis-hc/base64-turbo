@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## Unreleased
+
+### Changed
+
+* Requires `cpu-dispatch` 0.2, again a dependency on every target: 0.2 builds
+  on all of them, soft-float included, so the target-specific dependency
+  table is gone.
+* The `std` feature enables `cpu-dispatch/std`, which detects CPU features
+  through `std_detect` on `AArch64` Windows, Apple systems, FreeBSD and
+  OpenBSD.
+
+### Internal
+
+* The per-call kernel choice lives in `simd::{encode, decode}`, which return
+  `None` where scalar runs; targets without vector kernels get a stub module.
+  `Engine` no longer carries architecture `cfg`s outside the `unstable` raw
+  kernels.
+
 ## 0.6.2
 
 ### Fixed

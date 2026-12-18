@@ -108,11 +108,32 @@ mod engine;
 mod error;
 mod scalar;
 
+// Soft-float targets (`x86_64-unknown-none`, `*-uefi`, `aarch64-unknown-none-softfloat`)
+// can't enable SSE or NEON in a kernel (rust-lang/rust#117938, #134375).
 #[cfg(any(
     target_feature = "sse2",
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 mod simd;
+
+/// No vector kernels on this target: every call runs scalar.
+#[cfg(not(any(
+    target_feature = "sse2",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+mod simd {
+    use crate::{Config, Error};
+
+    #[inline]
+    pub(crate) const fn encode(_: &Config, _: &[u8], _: &mut [u8]) -> Option<()> {
+        None
+    }
+
+    #[inline]
+    pub(crate) const fn decode(_: &Config, _: &[u8], _: &mut [u8]) -> Option<Result<usize, Error>> {
+        None
+    }
+}
 
 pub use alphabet::Alphabet;
 pub use engine::{
