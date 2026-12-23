@@ -8,7 +8,7 @@
 **A Base64 codec that peaks past 100 GiB/s, without a line of `unsafe` of its own.**
 
 * **Fast.** AVX-512 VBMI, AVX2, SSSE3 and NEON kernels, picked at runtime, and SIMD128
-  on WebAssembly. 104 GiB/s encode and 108 GiB/s decode on AMD Zen 5, the fastest Rust
+  on WebAssembly. 79 GiB/s encode and 123 GiB/s decode on AMD Zen 5, the fastest Rust
   crate measured at 64 KiB.
 * **Proven.** `#![forbid(unsafe_code)]`. CPU-feature tokens and vector moves come from
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), where Kani proves every memory
@@ -67,10 +67,13 @@ assert_eq!(ENGINE.encode(b"hello"), "YETqZE6");
 assert_eq!(ENGINE.decode("YETqZE6").unwrap(), b"hello");
 ```
 
-Custom alphabets run at full speed on the scalar, VBMI and NEON kernels, which are table
-lookups; NEON decodes them when every character lies in `+`..=`z`. AVX2, SSSE3 and
-SIMD128 compute the RFC 4648 layout arithmetically, so they fall back to scalar for custom
-alphabets.
+Every kernel runs them:
+
+* **Scalar, VBMI:** at the speed of the built-in alphabets.
+* **NEON:** encodes at that speed and decodes up to 16% slower on Graviton4, or in scalar
+  if a character lies outside `+`..=`z`.
+* **AVX2, SSSE3, SIMD128:** slower than the built-in alphabets, faster than scalar. At
+  64 KiB on Coffee Lake, AVX2 encodes 2.7x and decodes 2.8x as fast as scalar.
 
 ## Benchmarks
 
@@ -79,22 +82,22 @@ the same core. Encode / decode at **64 KiB**, in GiB/s:
 
 | Library | Lang | Verified `unsafe` | `c8a.large` | `c7i.large` | `c8g.large` |
 | :--- | :---: | :--- | ---: | ---: | ---: |
-| **base64-turbo** | Rust | Kani + Fuzz | 80.0 / **107.5** | **27.7** / **41.6** | **10.9** / **10.4** |
-| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | **80.2** / 107.1 | 18.5 / 39.1 | 8.9 / 8.3 |
-| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 49.5 / 10.6 | 18.3 / 5.3 | 2.8 / 1.9 |
-| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 29.9 / 33.4 | 18.2 / 21.5 | 9.2 / 10.3 |
-| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.5 / 27.6 | 9.2 / 14.1 | 5.5 / 5.2 |
+| **base64-turbo** | Rust | Kani + Fuzz | 79.1 / **123.3** | **27.7** / **41.6** | **11.8** / **13.2** |
+| [Turbo-Base64](https://github.com/powturbo/Turbo-Base64) † | C | none published | **80.3** / 111.0 | 18.5 / 39.1 | 8.9 / 8.3 |
+| [base64-ng](https://crates.io/crates/base64-ng) | Rust | none published | 50.1 / 9.8 | 18.3 / 5.3 | 2.8 / 1.9 |
+| [encodify](https://crates.io/crates/encodify) | Rust | Fuzz | 29.9 / 33.6 | 18.2 / 21.5 | 9.2 / 10.4 |
+| [base64](https://crates.io/crates/base64) | Rust | MIRI + Fuzz | 13.4 / 27.6 | 9.2 / 14.1 | 5.5 / 5.2 |
 | [base64-simd](https://crates.io/crates/base64-simd) | Rust | none published | 14.6 / 14.5 | 9.5 / 9.3 | 5.6 / 4.7 |
 
 <sub>`c8a.large`: AMD EPYC 9R45 (Zen 5). `c7i.large`: Intel Xeon Platinum 8488C (Sapphire
 Rapids). `c8g.large`: AWS Graviton4 (Neoverse V2), NEON.</sub>
 
-![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8a-large-2026-12-01.png)
+![Base64 throughput by payload size on AWS c8a.large (AMD EPYC 9R45)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8a-large-2026-12-23.png)
 
 <details>
 <summary><code>c8g.large</code>: AWS Graviton4</summary>
 
-![Base64 throughput by payload size on AWS c8g.large (AWS Graviton4)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8g-large-2026-12-02.png)
+![Base64 throughput by payload size on AWS c8g.large (AWS Graviton4)](https://tee-git.com/hacer-bark/base64-turbo/raw/main/benches/imgs/c8g-large-2026-12-23.png)
 
 </details>
 
@@ -105,15 +108,15 @@ Rapids). `c8g.large`: AWS Graviton4 (Neoverse V2), NEON.</sub>
 
 </details>
 
-* **Peak:** 109.3 GiB/s encode, 126.2 GiB/s decode (both 4 KiB) on `c8a`. At 32 B,
-  latency is ~3.8 ns to encode and ~5.5 ns to decode.
-* **Turbo-Base64** is the one to beat. We lead encode by 16–36% at 32 B, 512 B, 4 KiB,
-  1 MiB and 10 MB, and decode by ~14% at 1 MiB. It leads decode at 512 B and 4 KiB by
-  4–13%. At 64 KiB, 512 KiB and 10 MB decode, and 64 KiB and 512 KiB encode, the two
-  trade places within run-to-run noise (±3%).
-* **NEON** (`c8g`) leads encode by 14–20% from 512 B up. Decode beats Turbo-Base64 by
-  19–30% from 512 B up, trades places with `encodify` within 6% from 4 KiB, and trails it
-  at 512 B (12%) and 32 B.
+* **Peak:** 127.5 GiB/s encode, 126.3 GiB/s decode (both 4 KiB) on `c8a`. At 32 B,
+  latency is ~3.7 ns to encode and ~4.9 ns to decode.
+* **Turbo-Base64** is the one to beat. On `c8a` we lead encode by 8-39% at 32 B, 512 B,
+  4 KiB, 1 MiB and 10 MiB, and decode by 4-89% at 32 B, 512 B, 64 KiB, 1 MiB and 10 MiB.
+  The rest (4 KiB and 512 KiB decode, 64 KiB and 512 KiB encode) is within ±3%.
+  Between those sizes, it leads decode by 3-8% at 8-16 KiB. By default its AVX-512 decode
+  checks one vector in four for invalid characters; ours checks all of them.
+* **NEON** (`c8g`) leads encode by 26–34% at every size and decode by 18–27% from 512 B
+  up. At 32 B, `base64-simd` decodes faster: 4.7 GiB/s to our 3.6.
 * **`base64`** is the only other crate with verification beyond fuzzing (MIRI), and runs
   at a quarter to a sixth of the speed.
 
@@ -182,8 +185,8 @@ ones, but it isn't fuzzed.
 `-C target-feature=+avx512f,+avx512bw,+avx512vbmi` selects that tier without detection.
 
 **CPUs without AVX2?** They get the SSSE3 kernel (Intel since Core 2, AMD since Bobcat and
-Bulldozer): about half of AVX2's throughput, two to three times scalar's. Older CPUs run
-scalar.
+Bulldozer): under half of AVX2's throughput, and against scalar 2.2x encoding and 2.8x
+decoding. Older CPUs run scalar.
 
 **WebAssembly?** Wasm can't detect features at runtime, so SIMD is opt-in. Enable
 `features = ["wasm-simd"]`; the module then needs an engine with SIMD, which every
@@ -193,11 +196,11 @@ still, but Safari won't load it. Without either, wasm runs scalar.
 ## Acknowledgements
 
 * **[Alfred Klomp](https://github.com/aklomp), [`aklomp/base64`](https://github.com/aklomp/base64)
-  (BSD-2-Clause).** The AVX2 and SSSE3 decoders' validation, the AVX2 encoder's loop, and
-  both encoders' single-LUT mapping. The URL-safe tables are our own, verified exhaustively.
+  (BSD-2-Clause).** The AVX2, SSSE3 and SIMD128 encoders' single-LUT mapping. The URL-safe
+  tables are our own, verified exhaustively.
 * **[Daniel Lemire](https://github.com/lemire) and Wojciech Muła,
   [`fastbase64`](https://github.com/lemire/fastbase64) (BSD-2-Clause).** An independent
-  write-up of the same decoder.
+  write-up of the same techniques.
 * **[`base64-simd`](https://crates.io/crates/base64-simd) (MIT)**, a source of ideas.
 
 ## License

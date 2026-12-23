@@ -2,31 +2,44 @@
 //!
 //! The AVX2 algorithm on 128-bit vectors, in the loop shape of the SIMD128
 //! kernels: 12 input bytes per 16-byte load, and overlapping vectors in place
-//! of most scalar tail work. Characters are mapped arithmetically from the
-//! RFC 4648 layout, so custom alphabets are routed to scalar by the dispatcher.
+//! of most scalar tail work. Custom alphabets take the same code with `CUSTOM`
+//! set, as on AVX2.
 
-use super::{window, window_mut};
-use crate::{Config, Error, scalar};
+use super::{DECODE_STD, DECODE_URL, window, window_mut};
+use crate::{Alphabet, Config, Error, scalar};
 use core::hint::black_box;
 use cpu_dispatch::{cast, kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m128i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8,
-    _mm_madd_epi16, _mm_maddubs_epi16, _mm_movemask_epi8, _mm_mullo_epi16, _mm_or_si128,
-    _mm_set1_epi8, _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
-    _mm_sub_epi8, _mm_subs_epu8,
+    __m128i, _mm_add_epi8, _mm_and_si128, _mm_avg_epu8, _mm_cmpgt_epi8, _mm_madd_epi16,
+    _mm_maddubs_epi16, _mm_movemask_epi8, _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi8,
+    _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_sub_epi8,
+    _mm_subs_epu8, _mm_xor_si128,
 };
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cmpgt_epi8,
-    _mm_madd_epi16, _mm_maddubs_epi16, _mm_movemask_epi8, _mm_mullo_epi16, _mm_or_si128,
-    _mm_set1_epi8, _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
-    _mm_sub_epi8, _mm_subs_epu8,
+    __m128i, _mm_add_epi8, _mm_and_si128, _mm_avg_epu8, _mm_cmpgt_epi8, _mm_madd_epi16,
+    _mm_maddubs_epi16, _mm_movemask_epi8, _mm_mullo_epi16, _mm_or_si128, _mm_set1_epi8,
+    _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_sub_epi8,
+    _mm_subs_epu8, _mm_xor_si128,
 };
 
 #[cfg(test)]
 mod tests;
+
+/// As on [AVX2](super::avx2): `table[i]` for each byte `i < 16 * N` of `idx`,
+/// from rows XOR-ed with the one before. `c16` is 16 in every byte.
+#[inline]
+#[target_feature(enable = "ssse3")]
+fn lookup<const N: usize>(rows: &[__m128i; N], mut idx: __m128i, c16: __m128i) -> __m128i {
+    let mut found = _mm_shuffle_epi8(rows[0], idx);
+    for &row in &rows[1..] {
+        idx = _mm_sub_epi8(idx, c16);
+        found = _mm_xor_si128(found, _mm_shuffle_epi8(row, idx));
+    }
+    found
+}
 
 /// [`encode_vec`]'s shuffle for the first 12 bytes of a 16-byte load; adding
 /// `k <= 4` to every index picks the 12 bytes from `k` instead.
@@ -44,41 +57,54 @@ const ENC_OFFSETS_URL: [i8; 16] = [
 /// Encode constants, built once per call.
 ///
 /// Reshuffle and single-LUT mapping after Alfred Klomp's `aklomp/base64` (BSD).
-struct EncodeConstants {
+struct EncodeConstants<const CUSTOM: bool> {
     align_mul: __m128i,
     field_mask: __m128i,
     field_mul: __m128i,
     offsets: __m128i,
     c51: __m128i,
     c25: __m128i,
+    /// The alphabet, for [`lookup`]; replaces the three above if `CUSTOM`.
+    rows: [__m128i; 4],
+    c16: __m128i,
 }
 
 #[target_feature(enable = "ssse3")]
-fn encode_constants<const URL: bool>() -> EncodeConstants {
+fn encode_constants<const CUSTOM: bool>(alphabet: &Alphabet) -> EncodeConstants<CUSTOM> {
     EncodeConstants {
         // As on AVX2, `black_box` keeps these power-of-two multiplies from
         // becoming shift sequences.
         align_mul: black_box(_mm_set1_epi32(0x0010_0001)),
         field_mask: _mm_set1_epi32(0x003F_03F0),
         field_mul: black_box(_mm_set1_epi32(0x0100_0010)),
-        offsets: cast(if URL {
+        offsets: cast(if alphabet.is_url_safe() {
             ENC_OFFSETS_URL
         } else {
             ENC_OFFSETS_STD
         }),
         c51: _mm_set1_epi8(51),
         c25: _mm_set1_epi8(25),
+        rows: cast(*alphabet.encode_rows()),
+        // Hidden, or LLVM subtracts from a fresh copy of the index for each row.
+        c16: black_box(_mm_set1_epi8(16)),
     }
 }
 
 /// 12 bytes of a 16-byte load, picked by `shuffle`, -> 16 characters.
 #[inline]
 #[target_feature(enable = "ssse3")]
-fn encode_vec(input: __m128i, shuffle: __m128i, k: &EncodeConstants) -> __m128i {
+fn encode_vec<const CUSTOM: bool>(
+    input: __m128i,
+    shuffle: __m128i,
+    k: &EncodeConstants<CUSTOM>,
+) -> __m128i {
     let shuffled = _mm_shuffle_epi8(input, shuffle);
     let aligned = _mm_srli_epi16(_mm_mullo_epi16(shuffled, k.align_mul), 10);
     let fields = _mm_mullo_epi16(_mm_and_si128(shuffled, k.field_mask), k.field_mul);
     let indices = _mm_or_si128(aligned, fields);
+    if CUSTOM {
+        return lookup(&k.rows, indices, k.c16);
+    }
 
     // Range 0 for indices 0..=25, 1 for 26..=51, then one each.
     let range = _mm_sub_epi8(
@@ -89,21 +115,27 @@ fn encode_vec(input: __m128i, shuffle: __m128i, k: &EncodeConstants) -> __m128i 
 }
 
 #[target_feature(enable = "ssse3")]
-fn encode_impl<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u8]) {
+fn encode_impl<const CUSTOM: bool>(config: &Config, input: &[u8], dst: &mut [u8]) {
     let len = input.len();
     if len < 16 {
         return scalar::encode_slice(config, input, dst);
     }
-    let k = encode_constants::<URL>();
+    let k = encode_constants::<CUSTOM>(config.alphabet);
     let first_12: __m128i = cast(ENC_FIRST_12);
 
     let (mut i, mut o) = (0, 0);
     while i + 52 <= len {
         let src = window::<52>(input, i);
         let out = window_mut::<64>(dst, o);
-        for j in 0..4 {
-            let v = encode_vec(load(window(src, 12 * j)), first_12, &k);
-            store(window_mut(out, 16 * j), v);
+        // All loads go before the stores, whose addresses they would wait on.
+        let raw: [__m128i; 4] = [
+            load(window(src, 0)),
+            load(window(src, 12)),
+            load(window(src, 24)),
+            load(window(src, 36)),
+        ];
+        for (j, raw) in raw.into_iter().enumerate() {
+            store(window_mut(out, 16 * j), encode_vec(raw, first_12, &k));
         }
         i += 48;
         o += 64;
@@ -133,7 +165,7 @@ fn encode_impl<const URL: bool>(config: &Config, input: &[u8], dst: &mut [u8]) {
 kernel! { "ssse3" =>
     /// Encodes `input` into `dst`, which must hold its encoded length.
     pub(crate) fn encode_slice_ssse3(config: &Config, input: &[u8], dst: &mut [u8]) {
-        if config.alphabet.is_url_safe() {
+        if config.alphabet.is_custom() {
             encode_impl::<true>(config, input, dst);
         } else {
             encode_impl::<false>(config, input, dst);
@@ -141,101 +173,74 @@ kernel! { "ssse3" =>
     }
 }
 
-/// A low-nibble validation row, complemented, as on AVX2: `andnot` then lets
-/// the shuffle take the raw byte, and a byte `>= 0x80` is rejected unmasked.
-const fn complement(row: [u8; 16]) -> [u8; 16] {
-    let mut out = [0; 16];
-    let mut i = 0;
-    while i < 16 {
-        out[i] = !row[i];
-        i += 1;
-    }
-    out
-}
-
-// Nibble validation after Wojciech Muła, tables shared with AVX2: a character
-// is invalid where `DEC_LO[lo nibble] & DEC_HI[hi nibble]` is nonzero.
-const DEC_LO_STD: [u8; 16] = complement([
-    0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x1A, 0x1B, 0x1B, 0x1B, 0x1A,
-]);
-const DEC_LO_URL: [u8; 16] = complement([
-    0x15, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x13, 0x3B, 0x3B, 0x3A, 0x3B, 0x33,
-]);
-const DEC_HI_STD: [u8; 16] = [
-    0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x08, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-];
-const DEC_HI_URL: [u8; 16] = [
-    0x10, 0x10, 0x01, 0x02, 0x04, 0x08, 0x04, 0x20, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
-];
-/// Index minus character by high nibble; `/` is moved to slot 1.
-const DEC_ROLL_STD: [i8; 16] = [0, 16, 19, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, 0, 0, 0];
-/// As [`DEC_ROLL_STD`]; `_` is moved to slot 13.
-const DEC_ROLL_URL: [i8; 16] = [0, 0, 17, 4, -65, -65, -71, -71, 0, 0, 0, 0, 0, -32, 0, 0];
-
 /// Picks bytes 2, 1, 0 of each 32-bit lane: a quad's 24 bits, big-endian.
 const PACK_SHUFFLE: [i8; 16] = [2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1];
 
-/// Decode constants, built once per call.
-struct DecodeConstants {
-    lut_lo: __m128i,
-    lut_hi: __m128i,
-    lut_roll: __m128i,
-    eq_char: __m128i,
-    eq_shift: __m128i,
+/// Decode constants, built once per call; `lo` and `roll` are
+/// [`DecodeTables`](super::DecodeTables).
+struct DecodeConstants<const CUSTOM: bool> {
+    lo: __m128i,
+    roll: __m128i,
+    mask_nibble: __m128i,
+    /// Indices by character from the space on, `0xFF` if invalid, for
+    /// [`lookup`]; replaces the three above if `CUSTOM`.
+    rows: [__m128i; 6],
+    c16: __m128i,
     pack_l1: __m128i,
     pack_l2: __m128i,
     pack_shuffle: __m128i,
-    mask_nibble: __m128i,
 }
 
 #[target_feature(enable = "ssse3")]
-fn decode_constants<const URL: bool>() -> DecodeConstants {
-    let (lut_lo, lut_hi, lut_roll, eq_char, eq_shift) = if URL {
-        (DEC_LO_URL, DEC_HI_URL, DEC_ROLL_URL, b'_', 8)
+fn decode_constants<const CUSTOM: bool>(alphabet: &Alphabet) -> DecodeConstants<CUSTOM> {
+    let tables = if alphabet.is_url_safe() {
+        DECODE_URL
     } else {
-        (DEC_LO_STD, DEC_HI_STD, DEC_ROLL_STD, b'/', -1)
+        DECODE_STD
     };
     DecodeConstants {
-        lut_lo: cast(lut_lo),
-        lut_hi: cast(lut_hi),
-        lut_roll: cast(lut_roll),
-        eq_char: _mm_set1_epi8(eq_char.cast_signed()),
-        eq_shift: _mm_set1_epi8(eq_shift),
+        lo: cast(tables.lo),
+        roll: cast(tables.roll),
+        mask_nibble: _mm_set1_epi8(0x0F),
+        rows: cast(*alphabet.decode_rows()),
+        // Hidden, or LLVM subtracts from a fresh copy of the index for each row.
+        c16: black_box(_mm_set1_epi8(16)),
         pack_l1: _mm_set1_epi32(0x0140_0140),
         pack_l2: _mm_set1_epi32(0x0001_1000),
         pack_shuffle: cast(PACK_SHUFFLE),
-        mask_nibble: _mm_set1_epi8(0x0F),
     }
 }
 
-/// 16 characters -> 12 bytes, in the low lanes, and their error bits.
-///
-/// `URL` is a const parameter so the standard alphabet, whose `eq_shift` is
-/// `-1`, drops an `and`.
+/// 16 characters -> their indices, above 63 where a character is invalid.
 #[inline]
 #[target_feature(enable = "ssse3")]
-fn decode_vec<const URL: bool>(input: __m128i, k: &DecodeConstants) -> (__m128i, __m128i) {
+fn decode_indices<const CUSTOM: bool>(input: __m128i, k: &DecodeConstants<CUSTOM>) -> __m128i {
+    if CUSTOM {
+        // The offset from the space, or 0, which is always invalid, for bytes
+        // outside ASCII: flipping bit 7 puts them all below it.
+        let flipped = _mm_xor_si128(input, _mm_set1_epi8(-0x80));
+        return lookup(&k.rows, _mm_subs_epu8(flipped, _mm_set1_epi8(-0x60)), k.c16);
+    }
     let hi_nibbles = _mm_and_si128(_mm_srli_epi16(input, 4), k.mask_nibble);
-    let err = _mm_andnot_si128(
-        _mm_shuffle_epi8(k.lut_lo, input),
-        _mm_shuffle_epi8(k.lut_hi, hi_nibbles),
-    );
+    let sum = _mm_add_epi8(_mm_shuffle_epi8(k.lo, input), hi_nibbles);
+    let slot = _mm_avg_epu8(input, sum);
+    _mm_add_epi8(input, _mm_shuffle_epi8(k.roll, slot))
+}
 
-    let eq = _mm_cmpeq_epi8(input, k.eq_char);
-    let shift = if URL {
-        _mm_and_si128(eq, k.eq_shift)
-    } else {
-        eq
-    };
-    let roll = _mm_shuffle_epi8(k.lut_roll, _mm_add_epi8(hi_nibbles, shift));
-    let indices = _mm_add_epi8(input, roll);
-
+/// 16 characters -> 12 bytes, in the low lanes, and their [`decode_indices`].
+#[inline]
+#[target_feature(enable = "ssse3")]
+fn decode_vec<const CUSTOM: bool>(
+    input: __m128i,
+    k: &DecodeConstants<CUSTOM>,
+) -> (__m128i, __m128i) {
+    let indices = decode_indices(input, k);
     let quads = _mm_madd_epi16(_mm_maddubs_epi16(indices, k.pack_l1), k.pack_l2);
-    (_mm_shuffle_epi8(quads, k.pack_shuffle), err)
+    (_mm_shuffle_epi8(quads, k.pack_shuffle), indices)
 }
 
 #[target_feature(enable = "ssse3")]
-fn decode_impl<const URL: bool>(
+fn decode_impl<const CUSTOM: bool>(
     config: &Config,
     input: &[u8],
     dst: &mut [u8],
@@ -246,10 +251,10 @@ fn decode_impl<const URL: bool>(
     if body < 16 {
         return scalar::decode_slice(config, input, dst);
     }
-    let k = decode_constants::<URL>();
+    let k = decode_constants::<CUSTOM>(config.alphabet);
 
-    // Errors are only gathered here and checked once at the end.
-    let mut err = _mm_setzero_si128();
+    // The indices are OR-ed together and checked once at the end.
+    let mut seen = _mm_setzero_si128();
     let (mut i, mut o) = (0, 0);
 
     // Each store spills 4 bytes into the next vector's output, which a later
@@ -257,17 +262,24 @@ fn decode_impl<const URL: bool>(
     while i + 80 <= body {
         let src = window::<64>(input, i);
         let out = window_mut::<52>(dst, o);
-        for j in 0..4 {
-            let (bytes, e) = decode_vec::<URL>(load(window(src, 16 * j)), &k);
-            err = _mm_or_si128(err, e);
+        // Loads first, as in encode.
+        let raw: [__m128i; 4] = [
+            load(window(src, 0)),
+            load(window(src, 16)),
+            load(window(src, 32)),
+            load(window(src, 48)),
+        ];
+        for (j, raw) in raw.into_iter().enumerate() {
+            let (bytes, indices) = decode_vec(raw, &k);
+            seen = _mm_or_si128(seen, indices);
             store(window_mut(out, 12 * j), bytes);
         }
         i += 64;
         o += 48;
     }
     while i + 32 <= body {
-        let (bytes, e) = decode_vec::<URL>(load(window(input, i)), &k);
-        err = _mm_or_si128(err, e);
+        let (bytes, indices) = decode_vec(load(window(input, i)), &k);
+        seen = _mm_or_si128(seen, indices);
         store(window_mut(dst, o), bytes);
         i += 16;
         o += 12;
@@ -277,14 +289,16 @@ fn decode_impl<const URL: bool>(
     // ends at `body`, rewriting part of the one before.
     while i < body {
         let at = i.min(body - 16);
-        let (bytes, e) = decode_vec::<URL>(load(window(input, at)), &k);
-        err = _mm_or_si128(err, e);
+        let (bytes, indices) = decode_vec(load(window(input, at)), &k);
+        seen = _mm_or_si128(seen, indices);
         let bytes: [u8; 16] = cast(bytes);
         window_mut::<12>(dst, at / 4 * 3).copy_from_slice(&bytes[..12]);
         i = at + 16;
     }
 
-    if _mm_movemask_epi8(_mm_cmpeq_epi8(err, _mm_setzero_si128())) != 0xFFFF {
+    if _mm_movemask_epi8(_mm_cmpgt_epi8(seen, _mm_set1_epi8(63))) != 0
+        || _mm_movemask_epi8(seen) != 0
+    {
         return Err(Error::InvalidCharacter);
     }
 
@@ -300,7 +314,7 @@ kernel! { "ssse3" =>
         input: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        if config.alphabet.is_url_safe() {
+        if config.alphabet.is_custom() {
             decode_impl::<true>(config, input, dst)
         } else {
             decode_impl::<false>(config, input, dst)

@@ -3,7 +3,7 @@
 use super::*;
 use crate::simd::Ssse3;
 use crate::simd::testutil::{
-    BUILTINS, STD, URL, check_decode, check_encode, check_rejects_invalid,
+    all_configs, check_decode, check_encode, check_rejects_invalid, padded_configs,
 };
 
 macro_rules! require_ssse3 {
@@ -19,7 +19,7 @@ macro_rules! require_ssse3 {
 #[test]
 fn ssse3_length_sweep() {
     let ssse3 = require_ssse3!();
-    for config in BUILTINS {
+    for config in all_configs() {
         for len in (0..=400).chain([1_000, 10_000, 100_003]) {
             check_encode(&config, |c, i, d| encode_slice_ssse3(ssse3, c, i, d), len);
             check_decode(&config, |c, i, d| decode_slice_ssse3(ssse3, c, i, d), len);
@@ -27,15 +27,15 @@ fn ssse3_length_sweep() {
     }
 }
 
-/// The nibble tables: every byte value, through the vector path, agrees with
+/// The decode tables: every byte value, through the vector path, agrees with
 /// the scalar decoder on validity and value.
 #[test]
 fn ssse3_decode_tables_match_scalar() {
     let ssse3 = require_ssse3!();
-    for config in [STD, URL] {
+    for config in padded_configs() {
         for byte in 0..=u8::MAX {
             let mut input = [byte; 24];
-            input[16..].fill(b'A');
+            input[16..].fill(config.alphabet.as_bytes()[0]);
 
             let mut vector_out = [0u8; 18];
             let mut scalar_out = [0u8; 18];
@@ -56,7 +56,7 @@ fn ssse3_decode_tables_match_scalar() {
 #[test]
 fn ssse3_decode_rejects_invalid_in_every_tier() {
     let ssse3 = require_ssse3!();
-    for config in [STD, URL] {
+    for config in padded_configs() {
         check_rejects_invalid(
             &config,
             |c, i, d| decode_slice_ssse3(ssse3, c, i, d),

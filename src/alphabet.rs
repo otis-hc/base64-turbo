@@ -8,8 +8,9 @@ const STANDARD_CHARS: &[u8; 64] =
 const URL_SAFE_CHARS: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// AVX2, SSSE3 and SIMD128 map characters arithmetically from the RFC 4648
-/// layout, so they can only serve the two built-in kinds.
+/// AVX2, SSSE3, SIMD128 and the NEON decoder map the built-in kinds
+/// arithmetically, from the RFC 4648 layout, and look custom characters up in
+/// tables, which is slower.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Standard,
@@ -28,13 +29,47 @@ const fn encode_pair_table(chars: &[u8; 64]) -> [u16; 4096] {
     table
 }
 
-/// Character -> index pre-shifted into its slot of a 24-bit group. Invalid
-/// characters map to `u32::MAX`, so OR-ing a group exceeds 24 bits on error.
+/// Character -> index, `0xFF` if invalid.
+#[cfg(any(
+    target_feature = "sse2",
+    all(
+        target_arch = "wasm32",
+        any(target_feature = "simd128", feature = "wasm-simd")
+    )
+))]
+#[allow(clippy::cast_possible_truncation)] // `i < 64`
+const fn decode_table(chars: &[u8; 64]) -> [u8; 256] {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0;
+    while i < 64 {
+        table[chars[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+}
+
+/// `N` rows of 16 from `table[at..]`, each XOR-ed with the row before it, as the
+/// AVX2 and SSSE3 lookups expect.
+#[cfg(target_feature = "sse2")]
+const fn xor_rows<const N: usize>(table: &[u8], at: usize) -> [[u8; 16]; N] {
+    let mut rows = [[0; 16]; N];
+    let mut i = 0;
+    while i < 16 * N {
+        let before = if i < 16 { 0 } else { table[at + i - 16] };
+        rows[i / 16][i % 16] = table[at + i] ^ before;
+        i += 1;
+    }
+    rows
+}
+
+/// Character -> index shifted into its slot of a 24-bit group, with the group's
+/// bytes swapped so that the first one is lowest. Invalid characters map to
+/// `u32::MAX`, so OR-ing a group exceeds 24 bits on error.
 const fn decode_shift_table(chars: &[u8; 64], shift: u32) -> [u32; 256] {
     let mut table = [u32::MAX; 256];
     let mut i: u32 = 0;
     while i < 64 {
-        table[chars[i as usize] as usize] = i << shift;
+        table[chars[i as usize] as usize] = (i << shift).swap_bytes() >> 8;
         i += 1;
     }
     table
@@ -82,7 +117,20 @@ pub struct Alphabet {
     chars: [u8; 64],
     /// Character -> index, `0xFF` if invalid. The low 128 entries are the VBMI
     /// decoder's `vpermi2b` table.
+    #[cfg(any(
+        target_feature = "sse2",
+        all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        )
+    ))]
     decode: [u8; 256],
+    /// [`xor_rows`] of `chars`.
+    #[cfg(target_feature = "sse2")]
+    encode_rows: [[u8; 16]; 4],
+    /// [`xor_rows`] of `decode` from the space on.
+    #[cfg(target_feature = "sse2")]
+    decode_rows: [[u8; 16]; 6],
     pairs: [u16; 4096],
     shifted: [[u32; 256]; 4],
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -91,14 +139,15 @@ pub struct Alphabet {
 
 impl Alphabet {
     /// Builds the tables without validating; callers uphold [`Alphabet::new`]'s rules.
-    #[allow(clippy::cast_possible_truncation)] // `i < 64`
     const fn build(chars: &[u8; 64]) -> Self {
-        let mut decode = [0xFFu8; 256];
-        let mut i = 0;
-        while i < 64 {
-            decode[chars[i] as usize] = i as u8;
-            i += 1;
-        }
+        #[cfg(any(
+            target_feature = "sse2",
+            all(
+                target_arch = "wasm32",
+                any(target_feature = "simd128", feature = "wasm-simd")
+            )
+        ))]
+        let decode = decode_table(chars);
 
         let kind = if same_chars(chars, STANDARD_CHARS) {
             Kind::Standard
@@ -111,7 +160,18 @@ impl Alphabet {
         Self {
             kind,
             chars: *chars,
+            #[cfg(any(
+                target_feature = "sse2",
+                all(
+                    target_arch = "wasm32",
+                    any(target_feature = "simd128", feature = "wasm-simd")
+                )
+            ))]
             decode,
+            #[cfg(target_feature = "sse2")]
+            encode_rows: xor_rows(chars, 0),
+            #[cfg(target_feature = "sse2")]
+            decode_rows: xor_rows(&decode, 0x20),
             pairs: encode_pair_table(chars),
             shifted: [
                 decode_shift_table(chars, 18),
@@ -128,7 +188,7 @@ impl Alphabet {
     ///
     /// Returns `None` unless every character is:
     ///
-    /// * visible ASCII (`0x21`..=`0x7E`, so no space) — the VBMI decoder relies on it;
+    /// * visible ASCII (`0x21`..=`0x7E`, so no space) — the vector decoders rely on it;
     /// * not `=`, which is reserved for padding;
     /// * distinct from the other 63.
     ///
@@ -147,7 +207,7 @@ impl Alphabet {
     /// ```
     ///
     /// The standard or URL-safe characters yield an alphabet identical to the
-    /// built-in one, SIMD coverage included.
+    /// built-in one, and as fast.
     #[must_use]
     pub const fn new(chars: &[u8; 64]) -> Option<Self> {
         let mut seen = [false; 256];
@@ -170,9 +230,28 @@ impl Alphabet {
         &self.chars
     }
 
+    #[cfg(any(
+        target_feature = "sse2",
+        all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        )
+    ))]
     #[inline]
     pub(crate) const fn decode_table(&self) -> &[u8; 256] {
         &self.decode
+    }
+
+    #[cfg(target_feature = "sse2")]
+    #[inline]
+    pub(crate) const fn encode_rows(&self) -> &[[u8; 16]; 4] {
+        &self.encode_rows
+    }
+
+    #[cfg(target_feature = "sse2")]
+    #[inline]
+    pub(crate) const fn decode_rows(&self) -> &[[u8; 16]; 6] {
+        &self.decode_rows
     }
 
     #[inline]
@@ -185,21 +264,22 @@ impl Alphabet {
         &self.shifted
     }
 
-    /// Whether the AVX2, SSSE3 and SIMD128 kernels can serve this alphabet.
     #[cfg(any(
         target_feature = "sse2",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(
             target_arch = "wasm32",
             any(target_feature = "simd128", feature = "wasm-simd")
         )
     ))]
     #[inline]
-    pub(crate) const fn has_arithmetic_kernels(&self) -> bool {
-        !matches!(self.kind, Kind::Custom)
+    pub(crate) const fn is_custom(&self) -> bool {
+        matches!(self.kind, Kind::Custom)
     }
 
     #[cfg(any(
         target_feature = "sse2",
+        all(target_arch = "aarch64", target_feature = "neon"),
         all(
             target_arch = "wasm32",
             any(target_feature = "simd128", feature = "wasm-simd")

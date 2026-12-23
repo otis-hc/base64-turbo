@@ -19,7 +19,8 @@ static BCRYPT: Alphabet = match Alphabet::new(BCRYPT_CHARS) {
 static BCRYPT_PAD: Engine = Engine::custom(&BCRYPT, true);
 static BCRYPT_NO_PAD: Engine = Engine::custom(&BCRYPT, false);
 
-/// Reaches past `+`..=`z` at both ends, so NEON decodes it in scalar.
+/// Reaches past `+`..=`z` at both ends, so NEON decodes it in scalar
+/// and the other kernels use every row of their tables.
 const WIDE_CHARS: &[u8; 64] = b"!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789~";
 
 static WIDE: Alphabet = match Alphabet::new(WIDE_CHARS) {
@@ -99,8 +100,8 @@ fn custom_alphabet_matches_oracle() {
 }
 
 /// The standard characters routed through the custom API must be
-/// indistinguishable from the built-in engine — that equivalence is what lets
-/// `Engine::custom` keep the AVX2 and NEON kernels for them.
+/// indistinguishable from the built-in engine: `Engine::custom` runs them on
+/// the faster arithmetic kernels.
 #[test]
 fn standard_chars_via_custom_api_match_builtin() {
     static STD: Alphabet =
@@ -132,7 +133,7 @@ fn standard_chars_via_custom_api_match_builtin() {
     )
 ))]
 #[test]
-fn direct_arithmetic_kernels_preserve_custom_alphabets() {
+fn direct_kernels_preserve_custom_alphabets() {
     let input = b"custom alphabet regression";
     let expected = encode(&BCRYPT_PAD, input);
     let mut encoded = vec![0; BCRYPT_PAD.encoded_len(input.len())];

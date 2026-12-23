@@ -1,391 +1,391 @@
 Benchmarking Base64_Performances/Encode/Memcpy/32
-  time:   [2.2784 ns 2.2871 ns 2.2951 ns]
-  thrpt:  [12.985 GiB/s 13.031 GiB/s 13.081 GiB/s]
+  time:   [2.2584 ns 2.2673 ns 2.2762 ns]
+  thrpt:  [13.093 GiB/s 13.144 GiB/s 13.196 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/32
-  time:   [12.265 ns 12.269 ns 12.273 ns]
-  thrpt:  [2.4283 GiB/s 2.4291 GiB/s 2.4299 GiB/s]
+  time:   [8.5628 ns 8.5687 ns 8.5747 ns]
+  thrpt:  [3.4756 GiB/s 3.4781 GiB/s 3.4804 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/32
-  time:   [11.388 ns 11.392 ns 11.397 ns]
-  thrpt:  [2.6149 GiB/s 2.6160 GiB/s 2.6170 GiB/s]
+  time:   [11.468 ns 11.472 ns 11.476 ns]
+  thrpt:  [2.5970 GiB/s 2.5979 GiB/s 2.5988 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/32
-  time:   [19.520 ns 19.525 ns 19.530 ns]
-  thrpt:  [1.5259 GiB/s 1.5264 GiB/s 1.5267 GiB/s]
+  time:   [20.146 ns 20.160 ns 20.173 ns]
+  thrpt:  [1.4774 GiB/s 1.4783 GiB/s 1.4793 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/32
-  time:   [11.723 ns 11.729 ns 11.735 ns]
-  thrpt:  [2.5395 GiB/s 2.5409 GiB/s 2.5422 GiB/s]
+  time:   [11.732 ns 11.739 ns 11.747 ns]
+  thrpt:  [2.5371 GiB/s 2.5387 GiB/s 2.5402 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/32
-  time:   [91.350 ns 91.354 ns 91.357 ns]
-  thrpt:  [334.05 MiB/s 334.06 MiB/s 334.07 MiB/s]
+  time:   [91.653 ns 91.659 ns 91.665 ns]
+  thrpt:  [332.92 MiB/s 332.95 MiB/s 332.97 MiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/32
-  time:   [12.653 ns 12.678 ns 12.705 ns]
-  thrpt:  [2.3458 GiB/s 2.3506 GiB/s 2.3553 GiB/s]
+  time:   [12.694 ns 12.732 ns 12.773 ns]
+  thrpt:  [2.3331 GiB/s 2.3407 GiB/s 2.3477 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/32
-  time:   [3.6860 ns 3.7065 ns 3.7304 ns]
-  thrpt:  [10.985 GiB/s 11.056 GiB/s 11.117 GiB/s]
+  time:   [3.6667 ns 3.6767 ns 3.6870 ns]
+  thrpt:  [11.114 GiB/s 11.145 GiB/s 11.176 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/32
-  time:   [17.420 ns 17.444 ns 17.470 ns]
-  thrpt:  [2.3457 GiB/s 2.3492 GiB/s 2.3524 GiB/s]
+  time:   [11.492 ns 11.496 ns 11.500 ns]
+  thrpt:  [3.5635 GiB/s 3.5647 GiB/s 3.5659 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/32
-  time:   [17.086 ns 17.090 ns 17.095 ns]
-  thrpt:  [2.3971 GiB/s 2.3978 GiB/s 2.3984 GiB/s]
+  time:   [17.159 ns 17.163 ns 17.167 ns]
+  thrpt:  [2.3870 GiB/s 2.3876 GiB/s 2.3882 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/32
-  time:   [26.484 ns 26.494 ns 26.504 ns]
-  thrpt:  [1.5461 GiB/s 1.5467 GiB/s 1.5473 GiB/s]
+  time:   [26.561 ns 26.574 ns 26.587 ns]
+  thrpt:  [1.5413 GiB/s 1.5420 GiB/s 1.5428 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/32
-  time:   [8.8068 ns 8.8071 ns 8.8076 ns]
-  thrpt:  [4.6526 GiB/s 4.6528 GiB/s 4.6530 GiB/s]
+  time:   [8.8112 ns 8.8116 ns 8.8121 ns]
+  thrpt:  [4.6502 GiB/s 4.6505 GiB/s 4.6507 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/32
-  time:   [175.03 ns 175.05 ns 175.06 ns]
-  thrpt:  [239.69 MiB/s 239.72 MiB/s 239.74 MiB/s]
+  time:   [175.31 ns 175.55 ns 175.86 ns]
+  thrpt:  [238.61 MiB/s 239.02 MiB/s 239.36 MiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/32
-  time:   [13.698 ns 13.703 ns 13.709 ns]
-  thrpt:  [2.9892 GiB/s 2.9903 GiB/s 2.9915 GiB/s]
+  time:   [13.696 ns 13.702 ns 13.707 ns]
+  thrpt:  [2.9895 GiB/s 2.9907 GiB/s 2.9919 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/512
-  time:   [11.584 ns 11.590 ns 11.596 ns]
-  thrpt:  [41.119 GiB/s 41.142 GiB/s 41.164 GiB/s]
+  time:   [11.663 ns 11.671 ns 11.678 ns]
+  thrpt:  [40.832 GiB/s 40.858 GiB/s 40.883 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/512
-  time:   [50.819 ns 50.832 ns 50.844 ns]
-  thrpt:  [9.3784 GiB/s 9.3807 GiB/s 9.3830 GiB/s]
+  time:   [46.636 ns 46.648 ns 46.659 ns]
+  thrpt:  [10.220 GiB/s 10.222 GiB/s 10.225 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/512
-  time:   [59.609 ns 59.614 ns 59.619 ns]
-  thrpt:  [7.9980 GiB/s 7.9987 GiB/s 7.9994 GiB/s]
+  time:   [59.631 ns 59.637 ns 59.642 ns]
+  thrpt:  [7.9950 GiB/s 7.9957 GiB/s 7.9964 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/512
-  time:   [93.518 ns 93.525 ns 93.533 ns]
-  thrpt:  [5.0981 GiB/s 5.0985 GiB/s 5.0989 GiB/s]
+  time:   [93.722 ns 93.740 ns 93.759 ns]
+  thrpt:  [5.0858 GiB/s 5.0868 GiB/s 5.0878 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/512
-  time:   [92.421 ns 92.470 ns 92.517 ns]
-  thrpt:  [5.1541 GiB/s 5.1567 GiB/s 5.1594 GiB/s]
+  time:   [93.058 ns 93.092 ns 93.124 ns]
+  thrpt:  [5.1205 GiB/s 5.1222 GiB/s 5.1241 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/512
-  time:   [332.27 ns 332.45 ns 332.64 ns]
-  thrpt:  [1.4335 GiB/s 1.4343 GiB/s 1.4351 GiB/s]
+  time:   [332.02 ns 332.20 ns 332.37 ns]
+  thrpt:  [1.4346 GiB/s 1.4354 GiB/s 1.4362 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/512
-  time:   [60.226 ns 60.230 ns 60.234 ns]
-  thrpt:  [7.9164 GiB/s 7.9170 GiB/s 7.9175 GiB/s]
+  time:   [60.181 ns 60.183 ns 60.186 ns]
+  thrpt:  [7.9228 GiB/s 7.9231 GiB/s 7.9234 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/512
-  time:   [14.752 ns 14.770 ns 14.787 ns]
-  thrpt:  [43.080 GiB/s 43.130 GiB/s 43.181 GiB/s]
+  time:   [14.819 ns 14.835 ns 14.851 ns]
+  thrpt:  [42.894 GiB/s 42.940 GiB/s 42.987 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/512
-  time:   [77.195 ns 77.227 ns 77.256 ns]
-  thrpt:  [8.2456 GiB/s 8.2488 GiB/s 8.2521 GiB/s]
+  time:   [57.560 ns 57.567 ns 57.574 ns]
+  thrpt:  [11.064 GiB/s 11.066 GiB/s 11.067 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/512
-  time:   [91.411 ns 91.519 ns 91.721 ns]
-  thrpt:  [6.9452 GiB/s 6.9605 GiB/s 6.9688 GiB/s]
+  time:   [91.417 ns 91.477 ns 91.540 ns]
+  thrpt:  [6.9589 GiB/s 6.9638 GiB/s 6.9684 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/512
-  time:   [136.06 ns 136.26 ns 136.46 ns]
-  thrpt:  [4.6681 GiB/s 4.6751 GiB/s 4.6819 GiB/s]
+  time:   [137.23 ns 137.29 ns 137.35 ns]
+  thrpt:  [4.6378 GiB/s 4.6400 GiB/s 4.6421 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/512
-  time:   [126.22 ns 126.24 ns 126.26 ns]
-  thrpt:  [5.0454 GiB/s 5.0461 GiB/s 5.0468 GiB/s]
+  time:   [126.23 ns 126.25 ns 126.26 ns]
+  thrpt:  [5.0453 GiB/s 5.0459 GiB/s 5.0466 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/512
-  time:   [1.3368 µs 1.3390 µs 1.3449 µs]
-  thrpt:  [485.04 MiB/s 487.15 MiB/s 487.97 MiB/s]
+  time:   [1.3264 µs 1.3265 µs 1.3266 µs]
+  thrpt:  [491.73 MiB/s 491.76 MiB/s 491.78 MiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/512
-  time:   [67.895 ns 67.913 ns 67.930 ns]
-  thrpt:  [9.3776 GiB/s 9.3800 GiB/s 9.3824 GiB/s]
+  time:   [67.912 ns 67.935 ns 67.960 ns]
+  thrpt:  [9.3736 GiB/s 9.3770 GiB/s 9.3802 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/4096
-  time:   [61.046 ns 61.071 ns 61.098 ns]
-  thrpt:  [62.436 GiB/s 62.464 GiB/s 62.489 GiB/s]
+  time:   [59.802 ns 59.842 ns 59.884 ns]
+  thrpt:  [63.701 GiB/s 63.746 GiB/s 63.789 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/4096
-  time:   [351.87 ns 351.92 ns 351.97 ns]
-  thrpt:  [10.838 GiB/s 10.840 GiB/s 10.841 GiB/s]
+  time:   [327.86 ns 327.89 ns 327.92 ns]
+  thrpt:  [11.633 GiB/s 11.634 GiB/s 11.635 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/4096
-  time:   [433.32 ns 433.34 ns 433.36 ns]
-  thrpt:  [8.8027 GiB/s 8.8031 GiB/s 8.8034 GiB/s]
+  time:   [433.45 ns 433.63 ns 434.13 ns]
+  thrpt:  [8.7871 GiB/s 8.7972 GiB/s 8.8008 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/4096
-  time:   [736.32 ns 736.88 ns 737.47 ns]
-  thrpt:  [5.1727 GiB/s 5.1768 GiB/s 5.1808 GiB/s]
+  time:   [732.82 ns 733.52 ns 734.24 ns]
+  thrpt:  [5.1955 GiB/s 5.2005 GiB/s 5.2055 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/4096
-  time:   [678.73 ns 678.89 ns 679.06 ns]
-  thrpt:  [5.6176 GiB/s 5.6191 GiB/s 5.6204 GiB/s]
+  time:   [680.75 ns 681.06 ns 681.40 ns]
+  thrpt:  [5.5983 GiB/s 5.6011 GiB/s 5.6037 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/4096
-  time:   [1.4995 µs 1.4997 µs 1.5000 µs]
-  thrpt:  [2.5432 GiB/s 2.5436 GiB/s 2.5440 GiB/s]
+  time:   [1.4994 µs 1.5000 µs 1.5007 µs]
+  thrpt:  [2.5420 GiB/s 2.5431 GiB/s 2.5442 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/4096
-  time:   [421.50 ns 421.51 ns 421.52 ns]
-  thrpt:  [9.0499 GiB/s 9.0501 GiB/s 9.0504 GiB/s]
+  time:   [421.63 ns 421.68 ns 421.80 ns]
+  thrpt:  [9.0438 GiB/s 9.0465 GiB/s 9.0476 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/4096
-  time:   [77.172 ns 77.192 ns 77.215 ns]
-  thrpt:  [65.904 GiB/s 65.923 GiB/s 65.940 GiB/s]
+  time:   [77.301 ns 77.334 ns 77.373 ns]
+  thrpt:  [65.769 GiB/s 65.802 GiB/s 65.831 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/4096
-  time:   [497.27 ns 498.07 ns 499.05 ns]
-  thrpt:  [10.197 GiB/s 10.217 GiB/s 10.233 GiB/s]
+  time:   [390.63 ns 390.67 ns 390.72 ns]
+  thrpt:  [13.024 GiB/s 13.026 GiB/s 13.027 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/4096
-  time:   [645.31 ns 645.62 ns 645.95 ns]
-  thrpt:  [7.8780 GiB/s 7.8819 GiB/s 7.8857 GiB/s]
+  time:   [636.88 ns 637.20 ns 637.55 ns]
+  thrpt:  [7.9817 GiB/s 7.9861 GiB/s 7.9901 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/4096
-  time:   [990.98 ns 991.02 ns 991.06 ns]
-  thrpt:  [5.1346 GiB/s 5.1349 GiB/s 5.1351 GiB/s]
+  time:   [991.22 ns 991.27 ns 991.32 ns]
+  thrpt:  [5.1333 GiB/s 5.1336 GiB/s 5.1338 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/4096
-  time:   [1.0757 µs 1.0760 µs 1.0768 µs]
-  thrpt:  [4.7259 GiB/s 4.7295 GiB/s 4.7309 GiB/s]
+  time:   [1.0759 µs 1.0760 µs 1.0761 µs]
+  thrpt:  [4.7290 GiB/s 4.7294 GiB/s 4.7299 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/4096
-  time:   [3.2137 µs 3.2155 µs 3.2175 µs]
-  thrpt:  [1.5816 GiB/s 1.5825 GiB/s 1.5834 GiB/s]
+  time:   [3.2067 µs 3.2073 µs 3.2078 µs]
+  thrpt:  [1.5863 GiB/s 1.5866 GiB/s 1.5869 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/4096
-  time:   [468.57 ns 468.60 ns 468.65 ns]
-  thrpt:  [10.858 GiB/s 10.859 GiB/s 10.860 GiB/s]
+  time:   [468.62 ns 468.64 ns 468.66 ns]
+  thrpt:  [10.858 GiB/s 10.858 GiB/s 10.859 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/65536
-  time:   [1.2032 µs 1.2034 µs 1.2036 µs]
-  thrpt:  [50.712 GiB/s 50.720 GiB/s 50.728 GiB/s]
+  time:   [1.2072 µs 1.2078 µs 1.2084 µs]
+  thrpt:  [50.510 GiB/s 50.533 GiB/s 50.558 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/65536
-  time:   [5.6137 µs 5.6200 µs 5.6301 µs]
-  thrpt:  [10.841 GiB/s 10.860 GiB/s 10.872 GiB/s]
+  time:   [5.1545 µs 5.1550 µs 5.1556 µs]
+  thrpt:  [11.839 GiB/s 11.840 GiB/s 11.841 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/65536
-  time:   [6.8590 µs 6.8593 µs 6.8597 µs]
-  thrpt:  [8.8977 GiB/s 8.8981 GiB/s 8.8986 GiB/s]
+  time:   [6.8581 µs 6.8583 µs 6.8585 µs]
+  thrpt:  [8.8992 GiB/s 8.8995 GiB/s 8.8998 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/65536
-  time:   [11.187 µs 11.187 µs 11.188 µs]
-  thrpt:  [5.4556 GiB/s 5.4558 GiB/s 5.4560 GiB/s]
+  time:   [11.184 µs 11.185 µs 11.185 µs]
+  thrpt:  [5.4568 GiB/s 5.4570 GiB/s 5.4572 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/65536
-  time:   [10.918 µs 10.921 µs 10.927 µs]
-  thrpt:  [5.5856 GiB/s 5.5887 GiB/s 5.5903 GiB/s]
+  time:   [10.907 µs 10.909 µs 10.910 µs]
+  thrpt:  [5.5942 GiB/s 5.5951 GiB/s 5.5960 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/65536
-  time:   [21.755 µs 21.760 µs 21.764 µs]
-  thrpt:  [2.8044 GiB/s 2.8050 GiB/s 2.8055 GiB/s]
+  time:   [21.676 µs 21.678 µs 21.679 µs]
+  thrpt:  [2.8154 GiB/s 2.8156 GiB/s 2.8158 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/65536
-  time:   [6.6168 µs 6.6171 µs 6.6174 µs]
-  thrpt:  [9.2235 GiB/s 9.2239 GiB/s 9.2243 GiB/s]
+  time:   [6.6180 µs 6.6185 µs 6.6191 µs]
+  thrpt:  [9.2211 GiB/s 9.2220 GiB/s 9.2226 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/65536
-  time:   [1.6928 µs 1.6932 µs 1.6936 µs]
-  thrpt:  [48.052 GiB/s 48.064 GiB/s 48.075 GiB/s]
+  time:   [1.6790 µs 1.6795 µs 1.6799 µs]
+  thrpt:  [48.444 GiB/s 48.457 GiB/s 48.470 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/65536
-  time:   [7.8501 µs 7.8505 µs 7.8509 µs]
-  thrpt:  [10.366 GiB/s 10.367 GiB/s 10.367 GiB/s]
+  time:   [6.1852 µs 6.1857 µs 6.1861 µs]
+  thrpt:  [13.156 GiB/s 13.157 GiB/s 13.158 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/65536
-  time:   [9.8156 µs 9.8166 µs 9.8176 µs]
-  thrpt:  [8.2895 GiB/s 8.2903 GiB/s 8.2911 GiB/s]
+  time:   [9.8342 µs 9.8397 µs 9.8453 µs]
+  thrpt:  [8.2661 GiB/s 8.2708 GiB/s 8.2755 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/65536
-  time:   [15.698 µs 15.698 µs 15.699 µs]
-  thrpt:  [5.1839 GiB/s 5.1841 GiB/s 5.1844 GiB/s]
+  time:   [15.700 µs 15.701 µs 15.702 µs]
+  thrpt:  [5.1831 GiB/s 5.1833 GiB/s 5.1836 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/65536
-  time:   [17.180 µs 17.182 µs 17.184 µs]
-  thrpt:  [4.7361 GiB/s 4.7366 GiB/s 4.7372 GiB/s]
+  time:   [17.182 µs 17.184 µs 17.186 µs]
+  thrpt:  [4.7353 GiB/s 4.7360 GiB/s 4.7366 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/65536
-  time:   [43.445 µs 43.477 µs 43.537 µs]
-  thrpt:  [1.8693 GiB/s 1.8719 GiB/s 1.8732 GiB/s]
+  time:   [43.423 µs 43.428 µs 43.435 µs]
+  thrpt:  [1.8737 GiB/s 1.8740 GiB/s 1.8742 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/65536
-  time:   [7.9017 µs 7.9041 µs 7.9066 µs]
-  thrpt:  [10.293 GiB/s 10.296 GiB/s 10.299 GiB/s]
+  time:   [7.8321 µs 7.8353 µs 7.8384 µs]
+  thrpt:  [10.383 GiB/s 10.387 GiB/s 10.391 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/524288
-  time:   [11.131 µs 11.135 µs 11.142 µs]
-  thrpt:  [43.825 GiB/s 43.852 GiB/s 43.867 GiB/s]
+  time:   [11.035 µs 11.036 µs 11.038 µs]
+  thrpt:  [44.237 GiB/s 44.244 GiB/s 44.250 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/524288
-  time:   [45.279 µs 45.284 µs 45.290 µs]
-  thrpt:  [10.781 GiB/s 10.783 GiB/s 10.784 GiB/s]
+  time:   [41.171 µs 41.183 µs 41.206 µs]
+  thrpt:  [11.850 GiB/s 11.856 GiB/s 11.860 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/524288
-  time:   [54.803 µs 54.805 µs 54.808 µs]
-  thrpt:  [8.9090 GiB/s 8.9094 GiB/s 8.9098 GiB/s]
+  time:   [54.802 µs 54.805 µs 54.808 µs]
+  thrpt:  [8.9090 GiB/s 8.9095 GiB/s 8.9099 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/524288
-  time:   [90.118 µs 90.123 µs 90.129 µs]
-  thrpt:  [5.4176 GiB/s 5.4179 GiB/s 5.4182 GiB/s]
+  time:   [90.057 µs 90.061 µs 90.065 µs]
+  thrpt:  [5.4214 GiB/s 5.4217 GiB/s 5.4219 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/524288
-  time:   [93.609 µs 93.651 µs 93.691 µs]
-  thrpt:  [5.2116 GiB/s 5.2139 GiB/s 5.2162 GiB/s]
+  time:   [93.331 µs 93.389 µs 93.443 µs]
+  thrpt:  [5.2254 GiB/s 5.2284 GiB/s 5.2317 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/524288
-  time:   [173.99 µs 174.03 µs 174.06 µs]
-  thrpt:  [2.8052 GiB/s 2.8058 GiB/s 2.8063 GiB/s]
+  time:   [172.20 µs 172.21 µs 172.22 µs]
+  thrpt:  [2.8352 GiB/s 2.8354 GiB/s 2.8355 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/524288
-  time:   [52.870 µs 52.930 µs 53.021 µs]
-  thrpt:  [9.2092 GiB/s 9.2251 GiB/s 9.2355 GiB/s]
+  time:   [52.851 µs 52.853 µs 52.855 µs]
+  thrpt:  [9.2380 GiB/s 9.2385 GiB/s 9.2389 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/524288
-  time:   [14.874 µs 14.876 µs 14.877 µs]
-  thrpt:  [43.762 GiB/s 43.766 GiB/s 43.770 GiB/s]
+  time:   [14.776 µs 14.778 µs 14.780 µs]
+  thrpt:  [44.048 GiB/s 44.054 GiB/s 44.060 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/524288
-  time:   [63.170 µs 63.174 µs 63.177 µs]
-  thrpt:  [10.305 GiB/s 10.306 GiB/s 10.306 GiB/s]
+  time:   [49.352 µs 49.355 µs 49.358 µs]
+  thrpt:  [13.190 GiB/s 13.191 GiB/s 13.192 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/524288
-  time:   [78.844 µs 78.854 µs 78.864 µs]
-  thrpt:  [8.2552 GiB/s 8.2563 GiB/s 8.2574 GiB/s]
+  time:   [78.817 µs 78.824 µs 78.832 µs]
+  thrpt:  [8.2586 GiB/s 8.2594 GiB/s 8.2602 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/524288
-  time:   [126.74 µs 126.75 µs 126.76 µs]
-  thrpt:  [5.1361 GiB/s 5.1366 GiB/s 5.1370 GiB/s]
+  time:   [126.64 µs 126.66 µs 126.69 µs]
+  thrpt:  [5.1389 GiB/s 5.1399 GiB/s 5.1409 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/524288
-  time:   [134.74 µs 134.77 µs 134.79 µs]
-  thrpt:  [4.8302 GiB/s 4.8309 GiB/s 4.8317 GiB/s]
+  time:   [134.29 µs 134.65 µs 134.93 µs]
+  thrpt:  [4.8249 GiB/s 4.8352 GiB/s 4.8482 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/524288
-  time:   [336.54 µs 336.87 µs 337.33 µs]
-  thrpt:  [1.9300 GiB/s 1.9326 GiB/s 1.9345 GiB/s]
+  time:   [336.44 µs 336.48 µs 336.52 µs]
+  thrpt:  [1.9347 GiB/s 1.9349 GiB/s 1.9351 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/524288
-  time:   [60.876 µs 60.879 µs 60.882 µs]
-  thrpt:  [10.694 GiB/s 10.694 GiB/s 10.695 GiB/s]
+  time:   [60.910 µs 60.917 µs 60.930 µs]
+  thrpt:  [10.685 GiB/s 10.687 GiB/s 10.689 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/1048576
-  time:   [30.403 µs 30.453 µs 30.504 µs]
-  thrpt:  [32.015 GiB/s 32.068 GiB/s 32.121 GiB/s]
+  time:   [24.297 µs 24.393 µs 24.494 µs]
+  thrpt:  [39.869 GiB/s 40.034 GiB/s 40.192 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/1048576
-  time:   [94.698 µs 94.873 µs 95.042 µs]
-  thrpt:  [10.275 GiB/s 10.293 GiB/s 10.312 GiB/s]
+  time:   [84.039 µs 84.077 µs 84.115 µs]
+  thrpt:  [11.610 GiB/s 11.615 GiB/s 11.620 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/1048576
-  time:   [112.92 µs 113.02 µs 113.12 µs]
-  thrpt:  [8.6332 GiB/s 8.6408 GiB/s 8.6483 GiB/s]
+  time:   [111.62 µs 111.71 µs 111.81 µs]
+  thrpt:  [8.7345 GiB/s 8.7416 GiB/s 8.7489 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/1048576
-  time:   [182.58 µs 182.67 µs 182.77 µs]
-  thrpt:  [5.3430 GiB/s 5.3459 GiB/s 5.3486 GiB/s]
+  time:   [181.32 µs 181.40 µs 181.48 µs]
+  thrpt:  [5.3810 GiB/s 5.3834 GiB/s 5.3858 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/1048576
-  time:   [180.68 µs 180.91 µs 181.17 µs]
-  thrpt:  [5.3902 GiB/s 5.3982 GiB/s 5.4049 GiB/s]
+  time:   [182.71 µs 182.78 µs 182.84 µs]
+  thrpt:  [5.3410 GiB/s 5.3429 GiB/s 5.3449 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/1048576
-  time:   [348.28 µs 348.44 µs 348.60 µs]
-  thrpt:  [2.8014 GiB/s 2.8027 GiB/s 2.8039 GiB/s]
+  time:   [345.14 µs 345.19 µs 345.24 µs]
+  thrpt:  [2.8286 GiB/s 2.8291 GiB/s 2.8295 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/1048576
-  time:   [108.48 µs 108.54 µs 108.60 µs]
-  thrpt:  [8.9923 GiB/s 8.9971 GiB/s 9.0019 GiB/s]
+  time:   [107.64 µs 107.73 µs 107.82 µs]
+  thrpt:  [9.0574 GiB/s 9.0650 GiB/s 9.0726 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/1048576
-  time:   [38.374 µs 38.481 µs 38.599 µs]
-  thrpt:  [33.734 GiB/s 33.837 GiB/s 33.932 GiB/s]
+  time:   [38.328 µs 38.386 µs 38.461 µs]
+  thrpt:  [33.855 GiB/s 33.921 GiB/s 33.972 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/1048576
-  time:   [129.59 µs 129.68 µs 129.78 µs]
-  thrpt:  [10.033 GiB/s 10.041 GiB/s 10.048 GiB/s]
+  time:   [101.50 µs 101.60 µs 101.70 µs]
+  thrpt:  [12.803 GiB/s 12.816 GiB/s 12.829 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/1048576
-  time:   [160.94 µs 161.01 µs 161.09 µs]
-  thrpt:  [8.0830 GiB/s 8.0868 GiB/s 8.0906 GiB/s]
+  time:   [160.84 µs 160.88 µs 160.92 µs]
+  thrpt:  [8.0917 GiB/s 8.0937 GiB/s 8.0957 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/1048576
-  time:   [261.82 µs 262.34 µs 262.95 µs]
-  thrpt:  [4.9519 GiB/s 4.9634 GiB/s 4.9732 GiB/s]
+  time:   [259.54 µs 259.63 µs 259.72 µs]
+  thrpt:  [5.0134 GiB/s 5.0151 GiB/s 5.0168 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/1048576
-  time:   [268.59 µs 268.77 µs 268.94 µs]
-  thrpt:  [4.8416 GiB/s 4.8446 GiB/s 4.8478 GiB/s]
+  time:   [265.43 µs 265.65 µs 265.86 µs]
+  thrpt:  [4.8976 GiB/s 4.9015 GiB/s 4.9056 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/1048576
-  time:   [673.59 µs 673.72 µs 673.86 µs]
-  thrpt:  [1.9323 GiB/s 1.9327 GiB/s 1.9331 GiB/s]
+  time:   [673.85 µs 674.00 µs 674.14 µs]
+  thrpt:  [1.9315 GiB/s 1.9319 GiB/s 1.9323 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/1048576
-  time:   [125.60 µs 125.67 µs 125.75 µs]
-  thrpt:  [10.355 GiB/s 10.361 GiB/s 10.367 GiB/s]
+  time:   [125.09 µs 125.14 µs 125.19 µs]
+  thrpt:  [10.401 GiB/s 10.405 GiB/s 10.410 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Memcpy/10485760
-  time:   [365.89 µs 366.61 µs 367.45 µs]
-  thrpt:  [26.577 GiB/s 26.637 GiB/s 26.690 GiB/s]
+  time:   [363.64 µs 363.76 µs 363.92 µs]
+  thrpt:  [26.835 GiB/s 26.846 GiB/s 26.856 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Turbo/10485760
-  time:   [937.21 µs 939.16 µs 941.23 µs]
-  thrpt:  [10.375 GiB/s 10.398 GiB/s 10.420 GiB/s]
+  time:   [871.88 µs 872.53 µs 873.24 µs]
+  thrpt:  [11.183 GiB/s 11.192 GiB/s 11.201 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Tb64/10485760
-  time:   [1.1450 ms 1.1473 ms 1.1500 ms]
-  thrpt:  [8.4917 GiB/s 8.5119 GiB/s 8.5292 GiB/s]
+  time:   [1.1417 ms 1.1434 ms 1.1455 ms]
+  thrpt:  [8.5251 GiB/s 8.5406 GiB/s 8.5535 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Std/10485760
-  time:   [1.8359 ms 1.8364 ms 1.8370 ms]
-  thrpt:  [5.3162 GiB/s 5.3178 GiB/s 5.3192 GiB/s]
+  time:   [1.8437 ms 1.8445 ms 1.8454 ms]
+  thrpt:  [5.2920 GiB/s 5.2944 GiB/s 5.2968 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Simd/10485760
-  time:   [1.8185 ms 1.8196 ms 1.8207 ms]
-  thrpt:  [5.3637 GiB/s 5.3670 GiB/s 5.3700 GiB/s]
+  time:   [1.8264 ms 1.8272 ms 1.8279 ms]
+  thrpt:  [5.3424 GiB/s 5.3447 GiB/s 5.3468 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Ng/10485760
-  time:   [3.4436 ms 3.4439 ms 3.4442 ms]
-  thrpt:  [2.8354 GiB/s 2.8357 GiB/s 2.8359 GiB/s]
+  time:   [3.4625 ms 3.4636 ms 3.4646 ms]
+  thrpt:  [2.8187 GiB/s 2.8195 GiB/s 2.8204 GiB/s]
 
 Benchmarking Base64_Performances/Encode/Encodify/10485760
-  time:   [1.1058 ms 1.1068 ms 1.1081 ms]
-  thrpt:  [8.8132 GiB/s 8.8233 GiB/s 8.8312 GiB/s]
+  time:   [1.0969 ms 1.0971 ms 1.0974 ms]
+  thrpt:  [8.8991 GiB/s 8.9011 GiB/s 8.9030 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Memcpy/10485760
-  time:   [503.26 µs 504.95 µs 506.76 µs]
-  thrpt:  [25.694 GiB/s 25.786 GiB/s 25.873 GiB/s]
+  time:   [486.57 µs 486.86 µs 487.21 µs]
+  thrpt:  [26.725 GiB/s 26.745 GiB/s 26.760 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Turbo/10485760
-  time:   [1.3251 ms 1.3267 ms 1.3289 ms]
-  thrpt:  [9.7981 GiB/s 9.8144 GiB/s 9.8263 GiB/s]
+  time:   [1.0418 ms 1.0428 ms 1.0438 ms]
+  thrpt:  [12.474 GiB/s 12.487 GiB/s 12.498 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Tb64/10485760
-  time:   [1.6485 ms 1.6520 ms 1.6557 ms]
-  thrpt:  [7.8640 GiB/s 7.8821 GiB/s 7.8984 GiB/s]
+  time:   [1.6509 ms 1.6531 ms 1.6551 ms]
+  thrpt:  [7.8671 GiB/s 7.8768 GiB/s 7.8872 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Std/10485760
-  time:   [2.6918 ms 2.6933 ms 2.6949 ms]
-  thrpt:  [4.8317 GiB/s 4.8346 GiB/s 4.8372 GiB/s]
+  time:   [2.6569 ms 2.6588 ms 2.6607 ms]
+  thrpt:  [4.8937 GiB/s 4.8973 GiB/s 4.9007 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Simd/10485760
-  time:   [2.6760 ms 2.6788 ms 2.6817 ms]
-  thrpt:  [4.8554 GiB/s 4.8607 GiB/s 4.8657 GiB/s]
+  time:   [2.6667 ms 2.6678 ms 2.6691 ms]
+  thrpt:  [4.8783 GiB/s 4.8807 GiB/s 4.8827 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Ng/10485760
-  time:   [6.8361 ms 6.8392 ms 6.8423 ms]
-  thrpt:  [1.9030 GiB/s 1.9039 GiB/s 1.9047 GiB/s]
+  time:   [6.8263 ms 6.8290 ms 6.8317 ms]
+  thrpt:  [1.9059 GiB/s 1.9067 GiB/s 1.9075 GiB/s]
 
 Benchmarking Base64_Performances/Decode/Encodify/10485760
-  time:   [1.2867 ms 1.2889 ms 1.2913 ms]
-  thrpt:  [10.084 GiB/s 10.102 GiB/s 10.120 GiB/s]
+  time:   [1.2769 ms 1.2772 ms 1.2776 ms]
+  thrpt:  [10.192 GiB/s 10.194 GiB/s 10.197 GiB/s]

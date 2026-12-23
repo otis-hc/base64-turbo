@@ -1,8 +1,8 @@
 [package]
 name = "base64-turbo"
-version = "0.6.3"
+version = "0.7.0"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.95"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 license = "0BSD OR Apache-2.0"
 description = "A Base64 engine that peaks past 100 GiB/s, with Kani-proven SIMD memory accesses"
@@ -24,8 +24,8 @@ std = ["cpu-dispatch/std"]
 unstable = []
 wasm-simd = []
 
-[dependencies]
-cpu-dispatch = { version = "0.2", default-features = false }
+[target.'cfg(any(target_feature = "sse2", all(target_arch = "aarch64", target_feature = "neon")))'.dependencies]
+cpu-dispatch = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"

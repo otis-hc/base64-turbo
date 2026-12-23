@@ -54,8 +54,7 @@
 //! # }
 //! ```
 //!
-//! Scalar, AVX-512 VBMI and NEON run custom alphabets at full speed; AVX2,
-//! SSSE3 and SIMD128 fall back to scalar for them. See [`Engine::custom`].
+//! Every kernel runs custom alphabets; [`Engine::custom`] lists how fast.
 //!
 //! ## Padding
 //!

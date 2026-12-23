@@ -88,11 +88,17 @@ impl Engine {
     ///
     /// # Performance
     ///
-    /// The scalar, AVX-512 VBMI and NEON kernels are table-driven and run a
-    /// custom alphabet at full speed; NEON decodes it only if every character
-    /// lies in `+`..=`z`. AVX2 derives characters arithmetically from the
-    /// RFC 4648 layout, so there a custom alphabet falls back to scalar. An
-    /// alphabet equal to a built-in one keeps every kernel.
+    /// Every kernel runs custom alphabets:
+    ///
+    /// * **Scalar, AVX-512 VBMI:** at the speed of the built-in ones.
+    /// * **NEON:** encodes at that speed and decodes up to 16% slower (Graviton4),
+    ///   or in scalar if a character lies outside `+`..=`z`.
+    /// * **AVX2, SSSE3, SIMD128:** slower than the built-in ones, as they look
+    ///   characters up instead of computing them. At 64 KiB on Coffee Lake they
+    ///   run 2.7x (AVX2), 1.4x (SSSE3) and 1.7x (SIMD128 in V8) as fast as scalar
+    ///   or better.
+    ///
+    /// An alphabet equal to a built-in one is as fast as that one.
     ///
     /// # Examples
     ///
@@ -344,8 +350,7 @@ impl Engine {
         self.decode_scalar_any(input, dst)
     }
 
-    /// Encodes with the AVX2 kernel directly. Custom alphabets fall back to
-    /// scalar.
+    /// Encodes with the AVX2 kernel directly.
     ///
     /// Returns `None`, writing nothing, where this CPU has no AVX2.
     ///
@@ -356,16 +361,12 @@ impl Engine {
     #[must_use]
     pub fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         let avx2 = simd::Avx2::get()?;
-        if self.config.alphabet.has_arithmetic_kernels() {
-            simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
-        } else {
-            scalar::encode_slice(&self.config, input, dst);
-        }
+        simd::avx2::encode_slice_avx2(avx2, &self.config, input, dst);
         Some(())
     }
 
-    /// Decodes with the AVX2 kernel directly. Custom alphabets and
-    /// pad-indifferent engines fall back to scalar.
+    /// Decodes with the AVX2 kernel directly. Pad-indifferent engines
+    /// fall back to scalar.
     ///
     /// Returns `None`, writing nothing, where this CPU has no AVX2.
     ///
@@ -380,7 +381,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         let avx2 = simd::Avx2::get()?;
-        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+        if self.decode_padding_indifferent {
             return Some(self.decode_scalar_any(input, dst));
         }
         Some(simd::avx2::decode_slice_avx2(
@@ -391,8 +392,7 @@ impl Engine {
         ))
     }
 
-    /// Encodes with the SSSE3 kernel directly. Custom alphabets fall back to
-    /// scalar.
+    /// Encodes with the SSSE3 kernel directly.
     ///
     /// Returns `None`, writing nothing, where this CPU has no SSSE3.
     ///
@@ -403,16 +403,12 @@ impl Engine {
     #[must_use]
     pub fn encode_ssse3(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
         let ssse3 = simd::Ssse3::get()?;
-        if self.config.alphabet.has_arithmetic_kernels() {
-            simd::ssse3::encode_slice_ssse3(ssse3, &self.config, input, dst);
-        } else {
-            scalar::encode_slice(&self.config, input, dst);
-        }
+        simd::ssse3::encode_slice_ssse3(ssse3, &self.config, input, dst);
         Some(())
     }
 
-    /// Decodes with the SSSE3 kernel directly. Custom alphabets and
-    /// pad-indifferent engines fall back to scalar.
+    /// Decodes with the SSSE3 kernel directly. Pad-indifferent engines
+    /// fall back to scalar.
     ///
     /// Returns `None`, writing nothing, where this CPU has no SSSE3.
     ///
@@ -427,7 +423,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", target_feature = "sse2"))]
     pub fn decode_ssse3(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
         let ssse3 = simd::Ssse3::get()?;
-        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+        if self.decode_padding_indifferent {
             return Some(self.decode_scalar_any(input, dst));
         }
         Some(simd::ssse3::decode_slice_ssse3(
@@ -524,8 +520,7 @@ impl Engine {
         ))
     }
 
-    /// Encodes with the SIMD128 kernel directly. Custom alphabets fall back
-    /// to scalar.
+    /// Encodes with the SIMD128 kernel directly.
     ///
     /// Always `Some`: wasm has no runtime detection, so this exists only where
     /// the target or the `wasm-simd` feature enables `simd128`.
@@ -540,16 +535,12 @@ impl Engine {
     ))]
     #[must_use]
     pub fn encode_simd128(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        if self.config.alphabet.has_arithmetic_kernels() {
-            simd::simd128::encode_slice_simd128(&self.config, input, dst);
-        } else {
-            scalar::encode_slice(&self.config, input, dst);
-        }
+        simd::simd128::encode_slice_simd128(&self.config, input, dst);
         Some(())
     }
 
-    /// Decodes with the SIMD128 kernel directly. Custom alphabets and
-    /// pad-indifferent engines fall back to scalar.
+    /// Decodes with the SIMD128 kernel directly. Pad-indifferent engines
+    /// fall back to scalar.
     ///
     /// Always `Some`, as [`Engine::encode_simd128`].
     ///
@@ -567,7 +558,7 @@ impl Engine {
         any(target_feature = "simd128", feature = "wasm-simd")
     ))]
     pub fn decode_simd128(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        if self.decode_padding_indifferent || !self.config.alphabet.has_arithmetic_kernels() {
+        if self.decode_padding_indifferent {
             return Some(self.decode_scalar_any(input, dst));
         }
         Some(simd::simd128::decode_slice_simd128(

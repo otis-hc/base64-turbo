@@ -7,6 +7,7 @@
 
 use crate::{Alphabet, Config, Error};
 use base64::Engine as _;
+use rand::seq::SliceRandom as _;
 
 /// A kernel with its token bound: `|config, input, dst| kernel(token, config, input, dst)`.
 pub(crate) trait EncodeFn: Fn(&Config, &[u8], &mut [u8]) {}
@@ -33,6 +34,26 @@ static BCRYPT_ALPHABET: Alphabet =
     };
 pub(crate) const BCRYPT: Config = config(&BCRYPT_ALPHABET, true);
 pub(crate) const BCRYPT_NO_PAD: Config = config(&BCRYPT_ALPHABET, false);
+
+/// A random alphabet out of all 93 characters allowed. Failures print it.
+pub(crate) fn random_alphabet() -> &'static Alphabet {
+    let mut chars: Vec<u8> = (b'!'..=b'~').filter(|&c| c != b'=').collect();
+    chars.shuffle(&mut rand::rng());
+    let alphabet = Alphabet::new(chars.first_chunk().expect("93 characters"));
+    Box::leak(Box::new(alphabet.expect("valid alphabet")))
+}
+
+/// The built-in alphabets, bcrypt's and a random one, padded.
+pub(crate) fn padded_configs() -> [Config; 4] {
+    [STD, URL, BCRYPT, config(random_alphabet(), true)]
+}
+
+/// [`padded_configs`], with and without padding.
+pub(crate) fn all_configs() -> [Config; 8] {
+    let [a, b, c, d] = padded_configs();
+    let no_pad = |c: Config| config(c.alphabet, false);
+    [a, b, c, d, no_pad(a), no_pad(b), no_pad(c), no_pad(d)]
+}
 
 /// Seeded xorshift, not `rand`: a failing length reproduces exactly.
 pub(crate) fn bytes(len: usize) -> Vec<u8> {
